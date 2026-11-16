@@ -1,0 +1,420 @@
+import CryptoKit
+import Foundation
+import TrailDomain
+
+// The repository owns one connection. Each synchronous method runs within its actor.
+actor StudyRepository {
+    private let db: SQLiteStore
+    private let photoDirectory: URL
+    let namespace: String
+
+    init(directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        photoDirectory = directory.appending(path: "Photos", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: photoDirectory, withIntermediateDirectories: true)
+        let store = try SQLiteStore(directory.appending(path: "pending.sqlite"))
+        try store.executeScript(Self.schema)
+        if let stored = try store.read("SELECT value FROM settings WHERE key = 'namespace'", map: { $0.text(0) }).first ?? nil {
+            namespace = stored
+        } else {
+            let id = newID()
+            try store.execute("INSERT INTO settings VALUES ('namespace', ?)", [.text(id)])
+            namespace = id
+        }
+        db = store
+        try Self.cleanOrphanPhotos(store, directory: photoDirectory)
+    }
+
+    func studies() throws -> [LocalStudy] {
+        let commands = try db.read("""
+            SELECT \(Self.commandColumns)
+            FROM outbox o JOIN local_studies s ON s.id = o.event_id
+            WHERE o.state NOT IN ('acknowledged', 'cancelled')
+               OR (o.state = 'acknowledged' AND o.resulting_revision > COALESCE(s.snapshot_revision, 0))
+            ORDER BY o.local_sequence
+            """, map: Self.readCommand)
+        let eventCommands = Dictionary(grouping: commands, by: \.eventId)
+        return try db.read("""
+            SELECT id, input_json, question, created_at_ms, revision, snapshot_json
+              FROM local_studies ORDER BY created_at_ms DESC, id ASC
+            """) { row in
+            let id = try row.required(row.text(0))
+            let input = try APIJSON.decode(StudyInput.self, from: row.required(row.data(1)))
+            let snapshot = try row.data(5).map { try APIJSON.decode(EventSnapshot.self, from: $0) }
+            var study = LocalStudy(id: id, input: input, question: row.text(2),
+                                   createdAtMs: try row.required(row.integer(3)),
+                                   revision: row.integer(4).map(Int.init), snapshot: snapshot)
+            study.commands = eventCommands[id, default: []]
+            return study
+        }
+    }
+
+    func submit(_ input: StudyInput, jpeg: Data, question: String?) throws -> String {
+        let id = newID()
+        let photoID = input.contextPayload.photoId
+        guard UUID(uuidString: photoID) != nil, !jpeg.isEmpty, jpeg.count <= 8 * 1024 * 1024 else {
+            throw TrailError.message("照片无法保存，请重新选图。")
+        }
+        let now = nowInMilliseconds()
+        let draft = CommandDraft(type: .createEvent, input: input, question: question?.nonBlank, occurredAtMs: now)
+        try draft.validate(allowAwaitingPhotoText: true)
+        let total = try db.read("SELECT COALESCE(SUM(byte_count), 0) FROM intake_files WHERE relative_path IS NOT NULL",
+                                map: { $0.integer(0) ?? 0 }).first ?? 0
+        let capacity = try photoDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        guard total + Int64(jpeg.count) <= 2 * 1024 * 1024 * 1024,
+              (capacity.volumeAvailableCapacityForImportantUsage ?? .max) - Int64(jpeg.count) >= 1024 * 1024 * 1024
+        else { throw TrailError.message("照片暂存空间不足，请腾出空间后再试。") }
+
+        let name = photoID + ".jpg"
+        let file = photoDirectory.appending(path: name)
+        let digest = sha256(jpeg)
+        try jpeg.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        do {
+            try db.transaction {
+                try db.execute("""
+                    INSERT INTO intake_files(file_id, owner_namespace, kind, sha256, byte_count, relative_path, state, created_at_ms)
+                    VALUES (?, ?, 'photo', ?, ?, ?, 'receiving', ?)
+                    """, [.text(photoID), .text(namespace), .text(digest), .integer(Int64(jpeg.count)), .text(name), .integer(now)])
+                try db.execute("INSERT INTO local_studies (id, input_json, question, created_at_ms) VALUES (?, ?, ?, ?)",
+                               [.text(id), .blob(try APIJSON.encode(input)), SQLValue(draft.question), .integer(now)])
+                try insert(draft, eventID: id, initialRevision: nil)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            throw error
+        }
+        return id
+    }
+
+    func enqueue(_ draft: CommandDraft, eventID: String, observedRevision: Int?) throws {
+        try draft.validate()
+        try db.transaction {
+            let exists = try db.read("SELECT 1 FROM local_studies WHERE id = ?", [.text(eventID)]) { _ in true }
+            guard exists.first == true else { throw TrailError.message("找不到这次学习。") }
+            let predecessor = try db.read("""
+                SELECT 1 FROM outbox WHERE event_id = ? AND state NOT IN ('acknowledged', 'cancelled') LIMIT 1
+                """, [.text(eventID)]) { _ in true }
+            try insert(draft, eventID: eventID, initialRevision: predecessor.isEmpty ? observedRevision : nil)
+        }
+    }
+
+    func supplyOriginal(_ id: String, input: StudyInput) throws {
+        try input.validate()
+        try db.transaction {
+            let draft = try db.read("""
+                SELECT draft_json FROM outbox
+                WHERE event_id = ? AND command_type = 'create_event' AND request_body IS NULL
+                  AND state IN ('queued', 'needs_attention') AND COALESCE(error_code, '') != 'unpaired'
+                """, [.text(id)]) { row in
+                    try APIJSON.decode(CommandDraft.self, from: row.required(row.data(0)))
+                }.first
+            guard var draft, let original = draft.input,
+                  original.contextPayload.photoId == input.contextPayload.photoId else {
+                throw TrailError.message("原请求已经开始发送。等 Mac 接收后再改原文。")
+            }
+            var corrected = input
+            if corrected.contextPayload.ocrEngine == "model" {
+                let photo = corrected.contextPayload
+                corrected.contextPayload = PhotoContext(photoId: photo.photoId, sceneCategory: photo.sceneCategory,
+                    imageWidth: photo.imageWidth, imageHeight: photo.imageHeight, ocrEngine: "none",
+                    ocrBlocks: [], selectedBlockIds: [])
+            }
+            draft.input = corrected
+            try db.execute("UPDATE local_studies SET input_json = ? WHERE id = ?",
+                           [.blob(try APIJSON.encode(corrected)), .text(id)])
+            try db.execute("""
+                UPDATE outbox SET command_id = ?, draft_json = ?, state = 'queued', attempt = 0,
+                    next_attempt_at_ms = 0, error_code = NULL, last_error = NULL
+                WHERE event_id = ? AND command_type = 'create_event'
+                """, [.text(newID()), .blob(try APIJSON.encode(draft)), .text(id)])
+        }
+    }
+
+    private func insert(_ draft: CommandDraft, eventID: String, initialRevision: Int?) throws {
+        try db.execute("""
+            INSERT INTO outbox (command_id, namespace, event_id, local_sequence, command_type, draft_json, initial_revision, created_at_ms)
+            VALUES (?, ?, ?, COALESCE((SELECT MAX(local_sequence) FROM outbox WHERE event_id = ?), 0) + 1, ?, ?, ?, ?)
+            """, [.text(newID()), .text(namespace), .text(eventID), .text(eventID), .text(draft.type.rawValue),
+                  .blob(try APIJSON.encode(draft)), SQLValue(initialRevision), .integer(nowInMilliseconds())])
+    }
+
+    func nextCommand() throws -> QueuedCommand? {
+        try db.read("""
+            SELECT \(Self.commandColumns)
+              FROM outbox o
+             WHERE o.state IN ('queued', 'sending') AND o.next_attempt_at_ms <= ?
+               AND NOT EXISTS (
+                   SELECT 1 FROM outbox p
+                    WHERE p.event_id = o.event_id AND p.local_sequence < o.local_sequence
+                      AND p.state NOT IN ('acknowledged', 'cancelled'))
+             ORDER BY o.created_at_ms, o.local_sequence LIMIT 1
+            """, [.integer(nowInMilliseconds())], map: Self.readCommand).first
+    }
+
+    func freeze(_ command: QueuedCommand, reading: PhotoText? = nil) throws -> Data {
+        let stillQueued = try db.read("""
+            SELECT 1 FROM outbox WHERE command_id = ? AND state IN ('queued', 'sending')
+            """, [.text(command.id)]) { _ in true }.first
+        guard stillQueued == true else { throw TrailError.message("原文已更新，正在等待新请求。") }
+        if let body = command.body { return body }
+        let revision: Int?
+        if command.draft.type == .createEvent {
+            revision = nil
+        } else {
+            let previous = try db.read("SELECT revision FROM local_studies WHERE id = ?", [.text(command.eventId)]) {
+                $0.integer(0).map(Int.init)
+            }.first ?? nil
+            guard let value = command.initialRevision ?? previous else {
+                throw TrailError.message("先等 Mac 保存原文，再发送修改。")
+            }
+            revision = value
+        }
+
+        var draft = command.draft
+        if let reading, var input = draft.input {
+            input.selectedText = reading.selectedText
+            if input.contextText == nil { input.contextText = reading.contextText }
+            draft.input = input
+        }
+        try draft.validate()
+        let body = try APIJSON.encode(CommandEnvelope(commandId: command.id, originNamespace: namespace,
+                                                       eventId: command.eventId, expectedRevision: revision, draft: draft))
+        guard body.count <= 2 * 1024 * 1024 else { throw APIError(status: 413, code: "too_large") }
+        var requestBytes = Data("POST\n/v1/commands\n".utf8)
+        requestBytes.append(body)
+        try db.transaction {
+            try db.execute("""
+                UPDATE outbox SET request_body = ?, request_sha256 = ?, state = 'sending', draft_json = ?
+                 WHERE command_id = ? AND request_body IS NULL
+                """, [.blob(body), .text(sha256(requestBytes)), .blob(try APIJSON.encode(draft)), .text(command.id)])
+            if let input = draft.input, reading != nil {
+                try db.execute("UPDATE local_studies SET input_json = ? WHERE id = ?",
+                               [.blob(try APIJSON.encode(input)), .text(command.eventId)])
+            }
+        }
+        return body
+    }
+
+    struct PhotoUpload: Sendable {
+        let id: String
+        let data: Data
+        let digest: String
+    }
+
+    func photoToUpload(for command: QueuedCommand) throws -> PhotoUpload? {
+        guard command.draft.type == .createEvent, let id = command.draft.input?.contextPayload.photoId else { return nil }
+        return try db.read("SELECT relative_path, sha256, state FROM intake_files WHERE file_id = ?", [.text(id)]) { row in
+            guard row.text(2) != "received" else { return nil }
+            let name = try row.required(row.text(0))
+            let data = try Data(contentsOf: photoDirectory.appending(path: name))
+            let digest = try row.required(row.text(1))
+            guard sha256(data) == digest else { throw TrailError.message("暂存照片校验失败，手机保留了原文件。") }
+            return PhotoUpload(id: id, data: data, digest: digest)
+        }.first ?? nil
+    }
+
+    func photoReceived(_ id: String) throws {
+        try db.execute("UPDATE intake_files SET state = 'received' WHERE file_id = ?", [.text(id)])
+    }
+
+    func acknowledge(_ command: QueuedCommand, with receipt: CommandReceipt) throws {
+        guard receipt.commandId == command.id, receipt.eventId == command.eventId, receipt.resultingRevision > 0 else {
+            throw TrailError.message("Mac 回执里的编号不匹配，原问题仍保存在手机上。")
+        }
+        try db.transaction {
+            try db.execute("UPDATE local_studies SET revision = ? WHERE id = ?",
+                           [.integer(Int64(receipt.resultingRevision)), .text(command.eventId)])
+            try db.execute("""
+                UPDATE outbox SET state = 'acknowledged', resulting_revision = ?, last_error = NULL, request_body = NULL,
+                                  acknowledged_at_ms = ? WHERE command_id = ?
+                """, [.integer(Int64(receipt.resultingRevision)), .integer(nowInMilliseconds()), .text(command.id)])
+        }
+
+        if let photoID = command.draft.input?.contextPayload.photoId, command.draft.type == .createEvent {
+            try? cleanReceivedPhoto(photoID)
+        }
+    }
+
+    private func cleanReceivedPhoto(_ id: String) throws {
+        let path = try db.read("SELECT relative_path FROM intake_files WHERE file_id = ? AND state = 'received'",
+                               [.text(id)], map: { $0.text(0) }).first ?? nil
+        guard let path else { return }
+        let file = photoDirectory.appending(path: path)
+        if FileManager.default.fileExists(atPath: file.path) {
+            try FileManager.default.removeItem(at: file)
+        }
+        try db.execute("UPDATE intake_files SET relative_path = NULL WHERE file_id = ?", [.text(id)])
+    }
+
+    func rememberFailure(_ command: QueuedCommand, message: String, code: String?, needsAttention: Bool) throws {
+        let delay = min(60_000, 1000 * (1 << min(command.attempt, 6)))
+        let jitter = Int64.random(in: 0...Int64(delay / 5))
+        try db.execute("""
+            UPDATE outbox SET state = ?, attempt = attempt + 1, next_attempt_at_ms = ?, last_error = ?, error_code = ?
+             WHERE command_id = ?
+            """, [.text(needsAttention ? "needs_attention" : "queued"),
+                  .integer(nowInMilliseconds() + Int64(delay) + jitter), .text(message), SQLValue(code), .text(command.id)])
+    }
+
+    func retryWaiting() throws {
+        try db.execute("UPDATE outbox SET next_attempt_at_ms = 0 WHERE state IN ('queued', 'sending')")
+    }
+
+    func retryAfterPairing() throws {
+        try db.execute("""
+            UPDATE outbox SET state = 'queued', next_attempt_at_ms = 0, last_error = NULL, error_code = NULL
+             WHERE state = 'needs_attention' AND error_code = 'unpaired'
+            """)
+        try retryWaiting()
+    }
+
+    func checkServiceID(_ id: String) throws {
+        let current = try db.read("SELECT value FROM settings WHERE key = 'service_id'", map: { $0.text(0) }).first ?? nil
+        if let current, current != id {
+            throw TrailError.message("这个码来自另一台 Mac。请使用原来的 Mac 配对。")
+        }
+    }
+
+    func bindServiceID(_ id: String) throws {
+        try checkServiceID(id)
+        try db.execute("INSERT OR IGNORE INTO settings VALUES ('service_id', ?)", [.text(id)])
+    }
+
+    func resolveConflict(_ commandID: String, eventID: String, revision: Int, retry: Bool) throws {
+        try db.transaction {
+            // Re-check the revision the user actually saw before allowing a new command.
+            let actual = try db.read("SELECT snapshot_revision FROM local_studies WHERE id = ?", [.text(eventID)]) {
+                $0.integer(0).map(Int.init)
+            }.first ?? nil
+            guard actual == revision else { throw TrailError.message("Mac 上的记录又变了，请先刷新。") }
+            if retry {
+                try db.execute("""
+                    UPDATE outbox SET command_id = ?, initial_revision = ?, request_body = NULL, request_sha256 = NULL,
+                        state = 'queued', attempt = 0, next_attempt_at_ms = 0, last_error = NULL, error_code = NULL
+                     WHERE command_id = ? AND event_id = ? AND state = 'needs_attention' AND error_code = 'revision_conflict'
+                    """, [.text(newID()), .integer(Int64(revision)), .text(commandID), .text(eventID)])
+            } else {
+                try db.execute("""
+                    UPDATE outbox SET state = 'cancelled', request_body = NULL
+                     WHERE command_id = ? AND event_id = ? AND state = 'needs_attention' AND error_code = 'revision_conflict'
+                    """, [.text(commandID), .text(eventID)])
+                try db.execute("""
+                    UPDATE outbox SET initial_revision = ?
+                     WHERE command_id = (
+                        SELECT command_id FROM outbox WHERE event_id = ? AND state = 'queued'
+                         ORDER BY local_sequence LIMIT 1)
+                    """, [.integer(Int64(revision)), .text(eventID)])
+            }
+        }
+    }
+
+    func cancelRejected(_ commandID: String) throws {
+        try db.execute("""
+            UPDATE outbox SET state = 'cancelled', request_body = NULL
+            WHERE command_id = ? AND state = 'needs_attention' AND command_type != 'create_event'
+              AND COALESCE(error_code, '') NOT IN ('unpaired', 'revision_conflict')
+            """, [.text(commandID)])
+    }
+
+    func applyCheckpoint(_ checkpoint: MessageCheckpoint, eventID: String) throws -> Bool {
+        let current = try db.read("SELECT snapshot_json FROM local_studies WHERE id = ?", [.text(eventID)]) {
+            try $0.data(0).map { try APIJSON.decode(EventSnapshot.self, from: $0) }
+        }.first ?? nil
+        guard var snapshot = current,
+              let index = snapshot.messages.firstIndex(where: { $0.id == checkpoint.messageId }),
+              checkpoint.contentRevision > snapshot.messages[index].contentRevision else { return false }
+        snapshot.messages[index].contentRevision = checkpoint.contentRevision
+        snapshot.messages[index].contentMarkdown = checkpoint.contentMarkdown
+        snapshot.messages[index].generationStatus = checkpoint.generationStatus
+        try saveSnapshot(snapshot)
+        return true
+    }
+
+    func saveSnapshot(_ snapshot: EventSnapshot) throws {
+        try db.transaction {
+            let previous = try db.read("SELECT snapshot_json FROM local_studies WHERE id = ?", [.text(snapshot.event.id)]) {
+                try $0.data(0).map { try APIJSON.decode(EventSnapshot.self, from: $0) }
+            }.first ?? nil
+            guard (previous?.event.revision ?? 0) <= snapshot.event.revision else { return }
+            var merged = snapshot
+            if let previous {
+                let messages = Dictionary(previous.messages.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                for index in merged.messages.indices {
+                    let incoming = merged.messages[index]
+                    if let local = messages[incoming.id], local.contentRevision > incoming.contentRevision {
+                        merged.messages[index].contentMarkdown = local.contentMarkdown
+                        merged.messages[index].contentRevision = local.contentRevision
+                        merged.messages[index].generationStatus = local.generationStatus
+                    }
+                }
+            }
+            try db.execute("UPDATE local_studies SET snapshot_json = ?, snapshot_revision = ? WHERE id = ?",
+                           [.blob(try APIJSON.encode(merged)), .integer(Int64(merged.event.revision)), .text(merged.event.id)])
+            try db.execute("""
+                DELETE FROM outbox WHERE event_id = ? AND state = 'acknowledged' AND resulting_revision <= ?
+                  AND acknowledged_at_ms < ?
+                """, [.text(merged.event.id), .integer(Int64(merged.event.revision)),
+                      .integer(nowInMilliseconds() - 30 * 24 * 60 * 60 * 1000)])
+            try db.execute("""
+                UPDATE outbox SET draft_json = ? WHERE event_id = ? AND state = 'acknowledged' AND resulting_revision <= ?
+                  AND draft_json <> ?
+                """, [.blob(Data("{}".utf8)), .text(merged.event.id), .integer(Int64(merged.event.revision)), .blob(Data("{}".utf8))])
+        }
+    }
+
+    private static func cleanOrphanPhotos(_ db: SQLiteStore, directory: URL) throws {
+        let referenced = Set(try db.read("SELECT relative_path FROM intake_files WHERE relative_path IS NOT NULL") {
+            $0.text(0)
+        }.compactMap { $0 })
+        // Only this app writes to Photos. Remove copies left before the create transaction committed.
+        for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            where file.pathExtension == "jpg" && UUID(uuidString: file.deletingPathExtension().lastPathComponent) != nil
+                && !referenced.contains(file.lastPathComponent) {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    private static let commandColumns = """
+        o.command_id, o.event_id, o.local_sequence, o.draft_json, o.initial_revision,
+        o.request_body, o.state, o.attempt, o.next_attempt_at_ms, o.last_error, o.error_code
+        """
+
+    private static func readCommand(_ row: SQLiteStore.Row) throws -> QueuedCommand {
+        let draft = try APIJSON.decode(CommandDraft.self, from: row.required(row.data(3)))
+        return QueuedCommand(id: try row.required(row.text(0)), eventId: try row.required(row.text(1)),
+                             sequence: Int(try row.required(row.integer(2))), draft: draft,
+                             initialRevision: row.integer(4).map(Int.init), body: row.data(5),
+                             state: try row.required(row.text(6)), attempt: Int(row.integer(7) ?? 0),
+                             nextAttemptAtMs: row.integer(8) ?? 0, lastError: row.text(9), errorCode: row.text(10))
+    }
+
+    private static let schema = """
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS local_studies (
+            id TEXT PRIMARY KEY, input_json BLOB NOT NULL, question TEXT, created_at_ms INTEGER NOT NULL,
+            revision INTEGER, snapshot_json BLOB, snapshot_revision INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS intake_files (
+            file_id TEXT PRIMARY KEY, owner_namespace TEXT NOT NULL, kind TEXT NOT NULL,
+            sha256 TEXT NOT NULL, byte_count INTEGER NOT NULL, relative_path TEXT,
+            state TEXT NOT NULL, created_at_ms INTEGER NOT NULL, processed_at_ms INTEGER,
+            delete_after_ms INTEGER, error TEXT
+        );
+        CREATE TABLE IF NOT EXISTS outbox (
+            command_id TEXT PRIMARY KEY, namespace TEXT NOT NULL,
+            event_id TEXT NOT NULL REFERENCES local_studies(id), local_sequence INTEGER NOT NULL,
+            command_type TEXT NOT NULL, draft_json BLOB NOT NULL, initial_revision INTEGER,
+            request_body BLOB, request_sha256 TEXT, state TEXT NOT NULL DEFAULT 'queued'
+                CHECK (state IN ('queued', 'sending', 'acknowledged', 'needs_attention', 'cancelled')),
+            attempt INTEGER NOT NULL DEFAULT 0, next_attempt_at_ms INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT, error_code TEXT, created_at_ms INTEGER NOT NULL,
+            resulting_revision INTEGER, acknowledged_at_ms INTEGER,
+            UNIQUE(event_id, local_sequence)
+        );
+        """
+}
+
+func sha256(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}

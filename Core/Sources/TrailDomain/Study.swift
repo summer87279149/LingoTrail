@@ -1,0 +1,395 @@
+import CoreGraphics
+import Foundation
+
+package enum SceneCategory: String, Codable, CaseIterable, Identifiable, Sendable {
+    case book, game, sign, other
+    package var id: Self { self }
+
+    package var title: String {
+        switch self {
+        case .book: "书页"
+        case .game: "游戏"
+        case .sign: "标牌"
+        case .other: "其他"
+        }
+    }
+}
+
+package enum LearningReason: String, Codable, CaseIterable, Identifiable, Sendable {
+    case word, phrase, grammar, pronunciation
+    package var id: Self { self }
+
+    package var title: String {
+        switch self {
+        case .word: "单词"
+        case .phrase: "短语"
+        case .grammar: "语法"
+        case .pronunciation: "发音"
+        }
+    }
+}
+
+package enum APIJSON {
+    package static func encode<T: Encodable>(_ value: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return try encoder.encode(value)
+    }
+
+    package static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(type, from: data)
+    }
+}
+
+package struct StudyInput: Codable, Sendable {
+    package init(selectedText: String, contextText: String?, sceneDescription: String? = nil, sceneDescriptionOrigin: String? = nil, sourceTitle: String? = nil, inputLanguage: String? = nil, contextPayload: PhotoContext) {
+        self.selectedText = selectedText
+        self.contextText = contextText
+        self.sceneDescription = sceneDescription
+        self.sceneDescriptionOrigin = sceneDescriptionOrigin
+        self.sourceTitle = sourceTitle
+        self.inputLanguage = inputLanguage
+        self.contextPayload = contextPayload
+    }
+
+    package var selectedText: String
+    package var contextText: String?
+    package var sceneDescription: String?
+    package var sceneDescriptionOrigin: String?
+    package var sourceTitle: String?
+    package var inputLanguage: String?
+    package var payloadVersion = 1
+    package var contextPayload: PhotoContext
+
+    package func validate(allowAwaitingPhotoText: Bool = false) throws {
+        guard (allowAwaitingPhotoText && contextPayload.ocrEngine == "model") || !selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw TrailError.message("请先选中或输入一句原文。")
+        }
+        guard selectedText.utf8.count <= 64 * 1024,
+              (contextText?.utf8.count ?? 0) <= 256 * 1024,
+              try APIJSON.encode(contextPayload).count <= 512 * 1024 else {
+            throw TrailError.message("文字超过上限，请缩小选区或裁剪图片。")
+        }
+    }
+}
+
+package struct PhotoContext: Codable, Sendable {
+    package init(photoId: String, sceneCategory: SceneCategory, imageWidth: Int, imageHeight: Int, ocrEngine: String, ocrBlocks: [OCRBlock], selectedBlockIds: [String]) {
+        self.photoId = photoId
+        self.sceneCategory = sceneCategory
+        self.imageWidth = imageWidth
+        self.imageHeight = imageHeight
+        self.ocrEngine = ocrEngine
+        self.ocrBlocks = ocrBlocks
+        self.selectedBlockIds = selectedBlockIds
+    }
+
+    package let photoId: String
+    package let sceneCategory: SceneCategory
+    package let imageWidth: Int
+    package let imageHeight: Int
+    package let ocrEngine: String
+    package let ocrBlocks: [OCRBlock]
+    package let selectedBlockIds: [String]
+}
+
+package struct OCRBlock: Codable, Sendable {
+    package init(id: String, text: String, bbox: ImageBox) {
+        self.id = id
+        self.text = text
+        self.bbox = bbox
+    }
+
+    package let id: String
+    package let text: String
+    package let bbox: ImageBox
+}
+
+package struct ImageBox: Codable, Sendable {
+    package let x: Double
+    package let y: Double
+    package let width: Double
+    package let height: Double
+
+    package var rect: CGRect { CGRect(x: x, y: y, width: width, height: height) }
+
+    package init(visionRect: CGRect) {
+        let clipped = CGRect(x: visionRect.minX, y: 1 - visionRect.maxY,
+                             width: visionRect.width, height: visionRect.height)
+            .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        x = clipped.isNull ? 0 : clipped.minX
+        y = clipped.isNull ? 0 : clipped.minY
+        width = clipped.isNull ? 0 : clipped.width
+        height = clipped.isNull ? 0 : clipped.height
+    }
+}
+
+package enum CommandType: String, Codable, Sendable {
+    case createEvent = "create_event"
+    case ask, regenerate, rate, favorite, discard, restore
+    case replaceInput = "replace_input"
+    case setReason = "set_reason"
+}
+
+package struct CommandDraft: Codable, Sendable {
+    package init(type: CommandType, input: StudyInput? = nil, question: String? = nil, inputVersion: Int? = nil, replyToMessageId: String? = nil, usePhoto: Bool? = nil, masteryRating: Int? = nil, learningReason: LearningReason? = nil, messageId: String? = nil, value: Bool? = nil, occurredAtMs: Int64? = nil) {
+        self.type = type
+        self.input = input
+        self.question = question
+        self.inputVersion = inputVersion
+        self.replyToMessageId = replyToMessageId
+        self.usePhoto = usePhoto
+        self.masteryRating = masteryRating
+        self.learningReason = learningReason
+        self.messageId = messageId
+        self.value = value
+        self.occurredAtMs = occurredAtMs
+    }
+
+    package let type: CommandType
+    package var input: StudyInput? = nil
+    package var question: String? = nil
+    package var inputVersion: Int? = nil
+    package var replyToMessageId: String? = nil
+    package var usePhoto: Bool? = nil
+    package var masteryRating: Int? = nil
+    package var learningReason: LearningReason? = nil
+    package var messageId: String? = nil
+    package var value: Bool? = nil
+    package var occurredAtMs: Int64? = nil
+
+    package func validate(allowAwaitingPhotoText: Bool = false) throws {
+        try input?.validate(allowAwaitingPhotoText: allowAwaitingPhotoText)
+        guard (question?.utf8.count ?? 0) <= 64 * 1024 else {
+            throw TrailError.message("问题太长，请缩短到 64 KiB 以内。")
+        }
+    }
+}
+
+package struct CommandEnvelope: Encodable, Sendable {
+    package init(commandId: String, originNamespace: String, eventId: String, expectedRevision: Int?, draft: CommandDraft) {
+        self.commandId = commandId
+        self.originNamespace = originNamespace
+        self.eventId = eventId
+        self.expectedRevision = expectedRevision
+        self.draft = draft
+    }
+
+    package let protocolVersion = 1
+    package let commandId: String
+    package let originNamespace: String
+    package let eventId: String
+    package let expectedRevision: Int?
+    package let draft: CommandDraft
+
+    package enum CodingKeys: String, CodingKey {
+        case protocolVersion, commandId, originNamespace, type, eventId, expectedRevision, payload
+    }
+
+    package enum PayloadKeys: String, CodingKey {
+        case originEventId, source, mode, occurredAtMs, sourceGroupId, input, question, inputVersion
+        case replyToMessageId, usePhoto, masteryRating, learningReason, messageId, value
+    }
+
+    package func encode(to encoder: Encoder) throws {
+        var root = encoder.container(keyedBy: CodingKeys.self)
+        try root.encode(protocolVersion, forKey: .protocolVersion)
+        try root.encode(commandId, forKey: .commandId)
+        try root.encode(originNamespace, forKey: .originNamespace)
+        try root.encode(draft.type, forKey: .type)
+        try root.encode(eventId, forKey: .eventId)
+        try root.encode(expectedRevision, forKey: .expectedRevision)
+
+        if draft.type == .replaceInput, let input = draft.input {
+            try root.encode(input, forKey: .payload)
+            return
+        }
+
+        var payload = root.nestedContainer(keyedBy: PayloadKeys.self, forKey: .payload)
+        switch draft.type {
+        case .createEvent:
+            try payload.encode(eventId, forKey: .originEventId)
+            try payload.encode("photo", forKey: .source)
+            try payload.encode("comprehension", forKey: .mode)
+            try payload.encode(draft.occurredAtMs, forKey: .occurredAtMs)
+            try payload.encode(draft.input?.contextPayload.photoId, forKey: .sourceGroupId)
+            try payload.encode(draft.input, forKey: .input)
+            try payload.encodeIfPresent(draft.question, forKey: .question)
+        case .ask, .regenerate:
+            try payload.encode(draft.inputVersion, forKey: .inputVersion)
+            try payload.encode(draft.replyToMessageId, forKey: .replyToMessageId)
+            try payload.encodeIfPresent(draft.question, forKey: .question)
+            try payload.encodeIfPresent(draft.usePhoto, forKey: .usePhoto)
+        case .replaceInput:
+            throw TrailError.message("缺少要保存的新原文。")
+        case .rate:
+            try payload.encode(draft.masteryRating, forKey: .masteryRating)
+        case .setReason:
+            try payload.encode(draft.learningReason, forKey: .learningReason)
+        case .favorite:
+            try payload.encode(draft.messageId, forKey: .messageId)
+            try payload.encode(draft.value, forKey: .value)
+        case .discard, .restore:
+            break
+        }
+    }
+}
+
+package struct CommandReceipt: Codable, Sendable {
+    package let commandId: String
+    package let eventId: String
+    package let resultingRevision: Int
+    package let messageId: String?
+    package let inputVersion: Int?
+}
+
+package struct EventSnapshot: Codable, Sendable {
+    package struct Event: Codable, Sendable {
+        package let id: String
+        package let revision: Int
+        package let status: String
+        package let masteryRating: Int
+        package let learningReason: LearningReason?
+    }
+
+    package struct Input: Codable, Sendable {
+        package let version: Int
+        package let selectedText: String
+        package let contextText: String?
+    }
+
+    package let event: Event
+    package let inputs: [Input]
+    package var messages: [StudyMessage]
+    package var currentInput: Input? { inputs.max { $0.version < $1.version } }
+}
+
+package struct StudyMessage: Codable, Identifiable, Sendable {
+    package let id: String
+    package let inputVersion: Int
+    package let messageIndex: Int
+    package let role: String
+    package var generationStatus: String
+    package var contentRevision: Int
+    package var contentMarkdown: String
+    package let favoritedAtMs: Int64?
+    package let errorCode: String?
+
+    package var isRunning: Bool { generationStatus == "pending" || generationStatus == "streaming" }
+    package var canFavorite: Bool { role == "assistant" && ["completed", "imported"].contains(generationStatus) }
+}
+
+package struct MessageCheckpoint: Decodable, Sendable {
+    package let messageId: String
+    package let contentRevision: Int
+    package let generationStatus: String
+    package let contentMarkdown: String
+}
+
+package struct LocalStudy: Identifiable, Sendable {
+    package init(id: String, input: StudyInput, question: String?, createdAtMs: Int64, revision: Int?, snapshot: EventSnapshot?) {
+        self.id = id
+        self.input = input
+        self.question = question
+        self.createdAtMs = createdAtMs
+        self.revision = revision
+        self.snapshot = snapshot
+    }
+
+    package let id: String
+    package let input: StudyInput
+    package let question: String?
+    package let createdAtMs: Int64
+    package var revision: Int?
+    package var snapshot: EventSnapshot?
+    package var commands: [QueuedCommand] = []
+
+    package var displayText: String {
+        latestInput.selectedText.nonBlank ?? question?.nonBlank ?? "照片提问"
+    }
+
+    package var isDiscarded: Bool {
+        if let command = commands.last(where: { [.discard, .restore].contains($0.draft.type) }) {
+            return command.draft.type == .discard
+        }
+        return snapshot?.event.status == "discarded"
+    }
+
+    package var rating: Int {
+        commands.last(where: { $0.draft.type == .rate })?.draft.masteryRating
+            ?? snapshot?.event.masteryRating ?? 0
+    }
+
+    package var reason: LearningReason? {
+        if let command = commands.last(where: { $0.draft.type == .setReason }) {
+            return command.draft.learningReason
+        }
+        return snapshot?.event.learningReason
+    }
+
+    package var latestInput: StudyInput {
+        if let replacement = commands.last(where: { $0.draft.type == .replaceInput })?.draft.input {
+            return replacement
+        }
+        var value = input
+        if let remote = snapshot?.currentInput {
+            value.selectedText = remote.selectedText
+            value.contextText = remote.contextText
+        }
+        return value
+    }
+
+    package func favorited(_ message: StudyMessage) -> Bool {
+        commands.last(where: { $0.draft.type == .favorite && $0.draft.messageId == message.id })?
+            .draft.value ?? (message.favoritedAtMs != nil)
+    }
+}
+
+package struct QueuedCommand: Identifiable, Sendable {
+    package init(id: String, eventId: String, sequence: Int, draft: CommandDraft, initialRevision: Int?, body: Data?, state: String, attempt: Int, nextAttemptAtMs: Int64, lastError: String?, errorCode: String?) {
+        self.id = id
+        self.eventId = eventId
+        self.sequence = sequence
+        self.draft = draft
+        self.initialRevision = initialRevision
+        self.body = body
+        self.state = state
+        self.attempt = attempt
+        self.nextAttemptAtMs = nextAttemptAtMs
+        self.lastError = lastError
+        self.errorCode = errorCode
+    }
+
+    package let id: String
+    package let eventId: String
+    package let sequence: Int
+    package let draft: CommandDraft
+    package let initialRevision: Int?
+    package var body: Data?
+    package var state: String
+    package var attempt: Int
+    package var nextAttemptAtMs: Int64
+    package var lastError: String?
+    package var errorCode: String?
+}
+
+package enum TrailError: LocalizedError, Sendable {
+    case message(String)
+
+    package var errorDescription: String? {
+        switch self {
+        case .message(let text): text
+        }
+    }
+}
+
+package func newID() -> String { UUID().uuidString.lowercased() }
+package func nowInMilliseconds() -> Int64 { Int64((Date().timeIntervalSince1970 * 1000).rounded()) }
+
+extension String {
+    package var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+    package var nonBlank: String? { trimmed.isEmpty ? nil : trimmed }
+}

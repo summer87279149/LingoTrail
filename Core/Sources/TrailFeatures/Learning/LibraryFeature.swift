@@ -1,0 +1,206 @@
+import ComposableArchitecture
+import Foundation
+import TrailDomain
+
+@Reducer
+struct LibraryFeature {
+    @ObservableState
+    struct State {
+        @Presents var capture: CaptureFeature.State?
+        @Presents var connection: ConnectionFeature.State?
+        var mac: MacConnection?
+        var studies: [LocalStudy] = []
+        var navigation: [String] = []
+        var pendingNavigation: String?
+        var showDiscarded = false
+        var isLoading = true
+        var error: String?
+        var isFlushing = false
+        var shortcutResult: String?
+        var waitForShortcutSave = false
+    }
+
+    enum Action: BindableAction {
+        case binding(BindingAction<State>)
+        case start
+        case clearError
+        case loadedConnection(MacConnection?)
+        case reload
+        case loadedStudies([LocalStudy])
+        case failed(String)
+        case openCapture
+        case openConnection
+        case capture(PresentationAction<CaptureFeature.Action>)
+        case connection(PresentationAction<ConnectionFeature.Action>)
+        case flush(force: Bool)
+        case flushed
+        case change(String, CommandDraft)
+        case supplyOriginal(String, StudyInput)
+        case refresh(String)
+        case observe(String)
+        case resolve(String, String, Int, Bool)
+        case cancelRejected(String)
+        case shortcut(String?)
+    }
+
+    private enum CancelID { case reload }
+
+    @Dependency(\.study) private var study
+    @Dependency(\.continuousClock) private var clock
+
+    var body: some ReducerOf<Self> {
+        BindingReducer()
+        Reduce { state, action in
+            switch action {
+            case .binding, .capture(.dismiss), .connection(.dismiss):
+                return .none
+            case .clearError:
+                state.error = nil
+                return .none
+            case .start:
+                state.isFlushing = false
+                return .merge(
+                    .run { [study] send in
+                        do { await send(.loadedConnection(try await study.connection())) }
+                        catch { await send(.failed(shownError(error, fallback: "配对信息读取失败。"))) }
+                        await send(.reload)
+                        await send(.flush(force: true))
+                    },
+                    .run { [study] send in
+                        for await _ in study.watchNetwork() {
+                            await send(.flush(force: true))
+                        }
+                    },
+                    .run { [clock] send in
+                        for await _ in clock.timer(interval: .seconds(1)) {
+                            await send(.flush(force: false))
+                        }
+                    }
+                )
+            case .loadedConnection(let mac):
+                state.mac = mac
+                return .none
+            case .reload:
+                return .run { [study] send in
+                    do { await send(.loadedStudies(try await study.list())) }
+                    catch { await send(.failed(shownError(error, fallback: "学习记录读取失败。"))) }
+                }
+                .cancellable(id: CancelID.reload, cancelInFlight: true)
+            case .loadedStudies(let studies):
+                state.studies = studies
+                state.isLoading = false
+                if let id = state.pendingNavigation, studies.contains(where: { $0.id == id }) {
+                    state.pendingNavigation = nil
+                    state.navigation = [id]
+                }
+                return .none
+            case .failed(let message):
+                state.error = message
+                state.isLoading = false
+                return .none
+            case .openCapture:
+                state.capture = CaptureFeature.State()
+                return .none
+            case .openConnection:
+                state.connection = ConnectionFeature.State(current: state.mac)
+                return .none
+            case .capture(.presented(.delegate(.saved(let id)))):
+                state.capture = nil
+                state.showDiscarded = false
+                state.pendingNavigation = id
+                if state.waitForShortcutSave {
+                    state.waitForShortcutSave = false
+                    state.shortcutResult = "已在手机暂存，会发到 Mac。"
+                }
+                return .send(.reload)
+            case .capture(.presented(.submitFailed(let error))) where state.waitForShortcutSave:
+                state.waitForShortcutSave = false
+                state.shortcutResult = error
+                return .none
+            case .connection(.presented(.delegate(.connected(let mac)))):
+                state.connection = nil
+                state.mac = mac
+                return .merge(.send(.reload), .send(.flush(force: true)))
+            case .capture, .connection:
+                return .none
+            case .flush(let force):
+                guard state.mac != nil, !state.isFlushing,
+                      force || state.studies.contains(where: {
+                          $0.commands.contains { ["queued", "sending"].contains($0.state) && $0.nextAttemptAtMs <= nowInMilliseconds() }
+                      }) else { return .none }
+                state.isFlushing = true
+                return .run { [study] send in
+                    do { try await study.flush(force) }
+                    catch is CancellationError { return }
+                    catch { await send(.failed(shownError(error, fallback: "待发内容读取失败。"))) }
+                    await send(.flushed)
+                }
+            case .flushed:
+                state.isFlushing = false
+                return .send(.reload)
+            case let .change(id, draft):
+                guard let item = state.studies.first(where: { $0.id == id }) else { return .none }
+                let revision = [item.snapshot?.event.revision, item.revision].compactMap { $0 }.max()
+                if draft.type == .discard, state.navigation.last == id {
+                    state.navigation.removeLast()
+                }
+                return write { [study] in try await study.enqueue(draft, id, revision) }
+            case let .supplyOriginal(id, input):
+                return write { [study] in try await study.supplyOriginal(id, input) }
+            case .refresh(let id):
+                return .run { [study] send in
+                    do { try await study.refresh(id) }
+                    catch is CancellationError { return }
+                    catch { await send(.failed(shownError(error, fallback: "暂时无法从 Mac 刷新。"))) }
+                    await send(.reload)
+                }
+            case .observe(let id):
+                return .run { [study, clock] send in
+                    while !Task.isCancelled {
+                        do {
+                            try await study.observe(id) { await send(.reload) }
+                        } catch is CancellationError {
+                            return
+                        } catch {
+                            // Re-open with an event snapshot after an offline period.
+                        }
+                        try await clock.sleep(for: .seconds(3))
+                    }
+                }
+            case let .resolve(command, event, revision, retry):
+                return write { [study] in try await study.resolveConflict(command, event, revision, retry) }
+            case .cancelRejected(let command):
+                return write { [study] in try await study.cancelRejected(command) }
+            case .shortcut(let question):
+                state.shortcutResult = nil
+                guard state.capture?.isSaving != true else {
+                    state.shortcutResult = "手机正在保存这句英文。"
+                    return .none
+                }
+                if state.capture == nil { state.capture = CaptureFeature.State() }
+                if let question = question?.nonBlank { state.capture?.question = question }
+                guard let capture = state.capture, capture.preview != nil, !capture.isRecognizing,
+                      !capture.useVision || capture.text.nonBlank != nil else {
+                    state.shortcutResult = "请在 LingoTrail 里拍照或选图，再选一句英文。"
+                    return .none
+                }
+                state.waitForShortcutSave = true
+                return .send(.capture(.presented(.submit)))
+            }
+        }
+        .ifLet(\.$capture, action: \.capture) { CaptureFeature() }
+        .ifLet(\.$connection, action: \.connection) { ConnectionFeature() }
+    }
+
+    private func write(_ operation: @escaping @Sendable () async throws -> Void) -> Effect<Action> {
+        .run { send in
+            do {
+                try await operation()
+                await send(.reload)
+                await send(.flush(force: false))
+            } catch {
+                await send(.failed(shownError(error, fallback: "手机未能保存修改，请重试。")))
+            }
+        }
+    }
+}

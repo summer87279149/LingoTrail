@@ -1,9 +1,11 @@
 import SwiftUI
+import TrailFeatures
 
-@main struct MyApp: App {
+@main
+struct LingoTrailApp: App {
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            TrailRootView()
         }
     }
 }
