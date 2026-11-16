@@ -1,60 +1,71 @@
-import Foundation
+import SwiftStreamingMarkdown
 import SwiftUI
+import UIKit
 
 struct MarkdownAnswer: View {
     let markdown: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                Text(block.attributed)
-                    .font(block.font)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
+        MarkdownView(text: markdown, config: config, listener: nil)
+            .tint(TrailStyle.accent)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var blocks: [Block] {
-        var output: [Block] = []
-        var code: [String]? = nil
-        for line in markdown.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
-            if line.hasPrefix("```") {
-                if let lines = code {
-                    output.append(Block(text: lines.joined(separator: "\n"), font: .system(.body, design: .monospaced), parse: false))
-                    code = nil
-                } else {
-                    code = []
-                }
-            } else if code != nil {
-                code?.append(line)
-            } else if !line.isEmpty {
-                let heading = line.prefix(while: { $0 == "#" }).count
-                if heading > 0 && line.dropFirst(heading).first == " " {
-                    output.append(Block(text: String(line.dropFirst(heading + 1)), font: heading == 1 ? .title3.weight(.semibold) : .headline))
-                } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
-                    output.append(Block(text: "• " + line.dropFirst(2), font: .body))
-                } else if line.hasPrefix("> ") {
-                    output.append(Block(text: String(line.dropFirst(2)), font: .body.italic()))
-                } else {
-                    output.append(Block(text: line, font: .body))
-                }
-            }
-        }
-        if let code, !code.isEmpty {
-            output.append(Block(text: code.joined(separator: "\n"), font: .system(.body, design: .monospaced), parse: false))
-        }
-        return output
+    private var config: MarkdownRenderConfig {
+        let body = streamingTextFonts(size: 16, weight: .regular)
+        let heading = streamingTextFonts(size: 22, weight: .semibold)
+        let ink = TrailStyle.ink
+        return MarkdownRenderConfig(
+            shouldAnimateText: false,
+            blockQuoteStyle: .init(textFonts: body, textColor: .secondary),
+            headingStyle: .init(
+                h1Font: streamingTextFonts(size: 28, weight: .semibold),
+                h2Font: streamingTextFonts(size: 23, weight: .semibold),
+                h3Font: heading, h4Font: heading, h5Font: body, h6Font: body, textColor: ink
+            ),
+            orderedListStyle: .init(textFonts: body, textColor: ink),
+            paragraphStyle: .init(textFonts: body, textColor: ink),
+            tableStyle: .init(
+                textFonts: streamingTextFonts(size: 12, weight: .regular),
+                headerTextColor: ink, regularTextColor: ink,
+                headerBackgroundColor: TrailStyle.surface,
+                borderColor: .secondary.opacity(0.35), actionButtonColor: TrailStyle.accent
+            ),
+            inlineStyle: .init(
+                boldTextColor: ink, linkTextFont: uiFont(size: 16, weight: .regular),
+                linkTextColor: TrailStyle.accent,
+                codeTextFont: .monospacedSystemFont(ofSize: 14, weight: .regular),
+                codeTextColor: ink, codeBackgroundColor: TrailStyle.surface,
+                codeUnderlineColor: .secondary.opacity(0.35)
+            ),
+            citationConfig: .init(isEnabled: false, font: uiFont(size: 12, weight: .medium),
+                                  textColor: TrailStyle.accent, backgroundColor: .clear)
+        )
     }
 
-    private struct Block {
-        let text: String
-        let font: Font
-        var parse = true
+    private func streamingTextFonts(size: CGFloat, weight: UIFont.Weight) -> TextFonts {
+        TextFonts(
+            normal: uiFont(size: size, weight: weight),
+            italic: italicFont(size: size, weight: weight),
+            bold: uiFont(size: size, weight: .semibold),
+            boldItalic: italicFont(size: size, weight: .semibold),
+            preferredLetterSpacing: nil,
+            preferredLineHeight: size * 1.45
+        )
+    }
 
-        var attributed: AttributedString {
-            guard parse, let formatted = try? AttributedString(markdown: text,
-                options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else { return AttributedString(text) }
-            return formatted
+    private func uiFont(size: CGFloat, weight: UIFont.Weight) -> UIFont {
+        let baseFont = UIFont.systemFont(ofSize: size, weight: weight)
+        let roundedDescriptor = baseFont.fontDescriptor.withDesign(.rounded)
+            ?? baseFont.fontDescriptor
+        return UIFont(descriptor: roundedDescriptor, size: size)
+    }
+
+    private func italicFont(size: CGFloat, weight: UIFont.Weight) -> UIFont {
+        let baseFont = uiFont(size: size, weight: weight)
+        guard let descriptor = baseFont.fontDescriptor.withSymbolicTraits(.traitItalic) else {
+            return baseFont
         }
+        return UIFont(descriptor: descriptor, size: size)
     }
 }

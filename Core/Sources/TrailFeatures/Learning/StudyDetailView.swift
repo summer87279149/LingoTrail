@@ -9,7 +9,6 @@ struct StudyDetailView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var followUp = ""
     @State private var savingFollowUp = false
-    @State private var showDiscardAlert = false
     @State private var editOriginal = false
     @State private var editedOriginal = ""
     @State private var editedContext = ""
@@ -20,6 +19,7 @@ struct StudyDetailView: View {
 
     private var canContinue: Bool {
         item.revision != nil && item.snapshot?.currentInput != nil && !item.isDiscarded
+            && !answers.contains(where: \.isRunning)
             && !item.commands.contains { [.replaceInput, .ask, .regenerate].contains($0.draft.type) && $0.state != "acknowledged" }
     }
 
@@ -30,8 +30,10 @@ struct StudyDetailView: View {
                 if let command = item.commands.first(where: { $0.state == "needs_attention" }) {
                     rejected(command)
                 }
-                if !item.isDiscarded { metadata }
                 conversation
+                if !item.isDiscarded, answers.contains(where: { $0.canFavorite }) {
+                    DisclosureGroup("学习标记") { metadata }
+                }
                 if item.isDiscarded {
                     Button("恢复到学习列表") { send(.init(type: .restore)) }
                         .buttonStyle(TrailPrimaryButton())
@@ -55,7 +57,7 @@ struct StudyDetailView: View {
                     if !item.isDiscarded {
                         Button("修改原文", systemImage: "pencil") { beginEditing() }
                             .disabled(!canEditOriginal)
-                        Button("这句不用存", systemImage: "eye.slash", role: .destructive) { showDiscardAlert = true }
+                        Button("移到已放弃", systemImage: "eye.slash") { send(.init(type: .discard)) }
                     }
                     Button("刷新", systemImage: "arrow.clockwise") {
                         if item.revision != nil { store.send(.refresh(item.id)) }
@@ -95,18 +97,13 @@ struct StudyDetailView: View {
                 }
             }
         }
-        .confirmationDialog("这句不用存？", isPresented: $showDiscardAlert, titleVisibility: .visible) {
-            Button("从学习列表隐藏", role: .destructive) { send(.init(type: .discard)) }
-        } message: {
-            Text("以后可以在「已放弃」里恢复。")
-        }
         .task(id: scenePhase == .active && isPaired && item.revision != nil && !item.isDiscarded) {
             if scenePhase == .active && isPaired && item.revision != nil && !item.isDiscarded {
                 await store.send(.observe(item.id)).finish()
             }
         }
         .safeAreaInset(edge: .bottom) {
-            if canContinue { prompt }
+            bottomActions
         }
         .refreshable {
             if item.revision != nil { await store.send(.refresh(item.id)).finish() }
@@ -131,7 +128,7 @@ struct StudyDetailView: View {
                   systemImage: "text.below.photo")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(TrailStyle.accent)
-            Text(item.latestInput.selectedText.nonBlank ?? "等待模型读出原文")
+            Text(item.latestInput.selectedText.nonBlank ?? "等待 Mac 读图")
                 .font(.system(.title2, design: .serif).weight(.medium))
                 .foregroundStyle(TrailStyle.ink)
                 .textSelection(.enabled)
@@ -144,12 +141,17 @@ struct StudyDetailView: View {
                 .font(.subheadline)
             }
             if item.revision == nil {
-                Label(item.commands.first(where: { $0.state == "queued" })?.lastError ?? "已暂存，等待 Mac",
-                      systemImage: "clock")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                if !isPaired {
-                    Button("连接 Mac") { store.send(.openConnection) }.font(.subheadline)
+                if let failure = item.commands.first(where: { $0.state == "queued" && $0.lastError != nil })?.lastError {
+                    Label(failure, systemImage: "clock").font(.subheadline)
+                    Button("立即重试") {
+                        store.send(.connectAutomatically)
+                        store.send(.flush(force: true))
+                    }
+                } else if !isPaired {
+                    Label("已保存在手机，连上 Mac 后自动发送", systemImage: "clock")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                } else if !item.commands.contains(where: { $0.state == "needs_attention" }) {
+                    ProgressView("正在发送照片…").font(.subheadline)
                 }
             } else if item.commands.contains(where: { ["queued", "sending"].contains($0.state) }) {
                 Label("有修改等待发送", systemImage: "clock")
@@ -231,12 +233,7 @@ struct StudyDetailView: View {
                         }
                     }
                     .disabled(!canContinue || item.isDiscarded)
-                    if item.revision != nil && item.snapshot?.currentInput?.version == message.inputVersion {
-                        Button("带照片重新讲解") {
-                            send(.init(type: .regenerate, inputVersion: message.inputVersion, replyToMessageId: message.id, usePhoto: true))
-                        }
-                        .disabled(!canContinue || item.isDiscarded)
-                    }
+
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -261,7 +258,7 @@ struct StudyDetailView: View {
             Label(command.lastError ?? "这次修改需要处理。", systemImage: "exclamationmark.circle")
                 .font(.subheadline).foregroundStyle(.red)
             if command.errorCode == "unpaired" {
-                Button("重新配对") { store.send(.openConnection) }
+                Button("检查 Mac 连接") { store.send(.openConnection) }
             } else if command.errorCode == "revision_conflict", let snapshot = item.snapshot {
                 conflictDetails(command, snapshot)
                 Button("用我的修改") { store.send(.resolve(command.id, item.id, snapshot.event.revision, true)) }
@@ -301,6 +298,30 @@ struct StudyDetailView: View {
         }
     }
 
+    private var bottomActions: some View {
+        HStack(alignment: .bottom, spacing: 10) {
+            Button { store.send(.openCapture) } label: {
+                Image(systemName: "camera.fill")
+                    .font(.system(size: 20, weight: .semibold))
+                    .frame(width: 50, height: 50)
+                    .foregroundStyle(TrailStyle.forest)
+                    .background(TrailStyle.lime, in: Circle())
+            }
+            .accessibilityLabel("再拍一张")
+            .buttonStyle(.plain)
+            if canContinue {
+                prompt
+            } else {
+                Spacer()
+            }
+        }
+        .frame(maxWidth: 650)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
+    }
+
     private var prompt: some View {
         HStack(alignment: .bottom, spacing: 10) {
             TextField("接着问…", text: $followUp, axis: .vertical)
@@ -327,11 +348,7 @@ struct StudyDetailView: View {
             }
             .disabled(followUp.nonBlank == nil || savingFollowUp)
         }
-        .frame(maxWidth: 650)
-        .padding(.horizontal, 20)
-        .padding(.vertical, 7)
-        .frame(maxWidth: .infinity)
-        .background(.bar)
+
     }
 
     private func send(_ draft: CommandDraft) { store.send(.change(item.id, draft)) }

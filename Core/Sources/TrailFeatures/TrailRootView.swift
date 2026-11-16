@@ -47,7 +47,6 @@ public struct TrailRootView: View {
         NavigationStack(path: $store.navigation) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 25) {
-                    hero
                     collection
                 }
                 .frame(maxWidth: 650)
@@ -57,14 +56,28 @@ public struct TrailRootView: View {
             }
             .background(TrailStyle.paper)
             .navigationTitle("LingoTrail")
+            .safeAreaInset(edge: .bottom) {
+                Button { store.send(.openCapture) } label: {
+                    Image(systemName: "camera.fill")
+                        .font(.system(size: 28, weight: .semibold))
+                        .frame(width: 68, height: 68)
+                        .foregroundStyle(TrailStyle.forest)
+                        .background(TrailStyle.lime, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("拍照")
+                .accessibilityIdentifier("open-capture")
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity)
+                .background(.bar)
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        store.send(.openConnection)
-                    } label: {
-                        Label("连接 Mac", systemImage: store.mac == nil ? "laptopcomputer" : "laptopcomputer.and.arrow.down")
+                    if store.mac == nil {
+                        Button { store.send(.openConnection) } label: {
+                            Label("Mac 状态", systemImage: "laptopcomputer")
+                        }
                     }
-                    .accessibilityLabel("连接 Mac")
                 }
             }
             .navigationDestination(for: String.self) { id in
@@ -103,51 +116,6 @@ public struct TrailRootView: View {
         } else {
             CaptureView(store: capture)
         }
-    }
-
-    private var hero: some View {
-        VStack(alignment: .leading, spacing: 15) {
-            Label("拍照学英语", systemImage: "viewfinder")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(TrailStyle.lime)
-            Text("拍下想弄懂的英文")
-                .font(.system(.largeTitle, design: .serif).weight(.semibold))
-                .foregroundStyle(.white)
-                .accessibilityAddTraits(.isHeader)
-            Text("拍书页、游戏画面或路牌，选一句原文，再接着问。")
-                .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.83))
-                .fixedSize(horizontal: false, vertical: true)
-            Button {
-                store.send(.openCapture)
-            } label: {
-                Label("拍照或选图", systemImage: "camera.fill")
-                    .font(.body.weight(.semibold))
-                    .padding(.horizontal, 18)
-                    .frame(minHeight: 48)
-                    .foregroundStyle(TrailStyle.forest)
-                    .background(TrailStyle.lime, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .padding(.top, 4)
-            .accessibilityIdentifier("open-capture")
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(alignment: .bottomTrailing) {
-            RoundedRectangle(cornerRadius: 25)
-                .fill(TrailStyle.forest)
-                .overlay(alignment: .bottomTrailing) {
-                    Image(systemName: "text.viewfinder")
-                        .font(.system(size: 118, weight: .ultraLight))
-                        .foregroundStyle(.white.opacity(0.08))
-                        .rotationEffect(.degrees(-9))
-                        .padding(-7)
-                        .accessibilityHidden(true)
-                }
-                .clipped()
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 25))
     }
 
     private var collection: some View {

@@ -1,43 +1,205 @@
 import AVFoundation
+import PhotosUI
 import SwiftUI
 import UIKit
 
-struct CameraCapture: UIViewControllerRepresentable {
-    let onPhoto: (Data?) -> Void
+struct CameraCapture: View {
+    let onPhoto: (Data) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var camera = StillCamera()
+    @State private var ready = false
+    @State private var busy = false
+    @State private var problem: String?
+    @State private var selected: PhotosPickerItem?
 
-    func makeCoordinator() -> Coordinator { Coordinator(onPhoto: onPhoto) }
-
-    func makeUIViewController(context: Context) -> UIImagePickerController {
-        let controller = UIImagePickerController()
-        controller.sourceType = .camera
-        controller.cameraCaptureMode = .photo
-        controller.delegate = context.coordinator
-        return controller
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Color.black.ignoresSafeArea()
+            CameraPreview(session: camera.session).ignoresSafeArea()
+            Button { dismiss() } label: {
+                Image(systemName: "xmark").frame(width: 48, height: 48)
+            }
+            .accessibilityLabel("关闭相机")
+            .disabled(busy)
+            .padding(12)
+        }
+        .safeAreaInset(edge: .bottom) {
+            VStack(spacing: 12) {
+                if busy { ProgressView("正在读取照片…").tint(.white) }
+                if let problem {
+                    Text(problem).font(.subheadline).multilineTextAlignment(.center)
+                } else if !ready && !busy {
+                    ProgressView("正在打开相机…").tint(.white)
+                }
+                HStack {
+                    PhotosPicker(selection: $selected, matching: .images) {
+                        Image(systemName: "photo.on.rectangle").font(.title2)
+                            .frame(width: 52, height: 52)
+                    }
+                    .accessibilityLabel("从相册选照片")
+                    .disabled(busy)
+                    Spacer()
+                    Button {
+                        busy = true
+                        Task {
+                            let bytes = await camera.photo(rotation: CameraRotation.angle(for: UIDevice.current.orientation))
+                            finish(bytes)
+                        }
+                    } label: {
+                        Circle().strokeBorder(.white, lineWidth: 3)
+                            .overlay { Circle().fill(.white).padding(6) }
+                            .frame(width: 74, height: 74)
+                    }
+                    .disabled(!ready || busy)
+                    .opacity(ready && !busy ? 1 : 0.45)
+                    .accessibilityLabel("拍照")
+                    Spacer()
+                    Color.clear.frame(width: 52, height: 52).accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 26)
+            .padding(.vertical, 13)
+            .background(.black.opacity(0.86))
+        }
+        .foregroundStyle(.white)
+        .buttonStyle(.plain)
+        .background(Color.black)
+        .task {
+            let allowed: Bool
+            switch AVCaptureDevice.authorizationStatus(for: .video) {
+            case .authorized: allowed = true
+            case .notDetermined: allowed = await AVCaptureDevice.requestAccess(for: .video)
+            default: allowed = false
+            }
+            guard !Task.isCancelled else { return }
+            if allowed {
+                ready = await camera.start()
+                if !ready { problem = "相机暂不可用。可以从左下角选照片。" }
+            } else {
+                problem = "没有相机权限。可以从相册选图，或在 iPhone 设置中允许相机。"
+            }
+        }
+        .onDisappear { camera.stop() }
+        .task(id: selected) {
+            guard let item = selected else { return }
+            busy = true
+            let data = try? await item.loadTransferable(type: Data.self)
+            guard !Task.isCancelled else { return }
+            selected = nil
+            finish(data)
+        }
     }
 
-    func updateUIViewController(_ controller: UIImagePickerController, context: Context) {}
-
-    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
-        let onPhoto: (Data?) -> Void
-
-        init(onPhoto: @escaping (Data?) -> Void) {
-            self.onPhoto = onPhoto
+    private func finish(_ data: Data?) {
+        if let data, !data.isEmpty {
+            onPhoto(data)
+        } else {
+            problem = "未能读取照片，请再试一次。"
+            busy = false
         }
+    }
+}
 
-        func imagePickerController(_ picker: UIImagePickerController,
-                                   didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
-            onPhoto((info[.originalImage] as? UIImage)?.jpegData(compressionQuality: 0.96))
-        }
+private struct CameraPreview: UIViewRepresentable {
+    let session: AVCaptureSession
 
-        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { onPhoto(nil) }
+    func makeUIView(context: Context) -> PreviewView {
+        let view = PreviewView()
+        view.preview.videoGravity = .resizeAspectFill
+        view.preview.session = session
+        return view
     }
 
-    static func available() async -> Bool {
-        guard UIImagePickerController.isSourceTypeAvailable(.camera) else { return false }
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized: return true
-        case .notDetermined: return await AVCaptureDevice.requestAccess(for: .video)
-        default: return false
+    func updateUIView(_ view: PreviewView, context: Context) {}
+
+    final class PreviewView: UIView {
+        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+        var preview: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let angle = CameraRotation.angle(for: UIDevice.current.orientation)
+            if let connection = preview.connection, connection.isVideoRotationAngleSupported(angle) {
+                connection.videoRotationAngle = angle
+            }
         }
+    }
+}
+
+private enum CameraRotation {
+    static func angle(for orientation: UIDeviceOrientation) -> CGFloat {
+        switch orientation {
+        case .landscapeLeft: 0
+        case .landscapeRight: 180
+        case .portraitUpsideDown: 270
+        default: 90
+        }
+    }
+}
+
+// All session changes and in-flight capture state run on this serial queue.
+private final class StillCamera: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
+    let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "LingoTrail.StillCamera", qos: .userInitiated)
+    private let output = AVCapturePhotoOutput()
+    private var pending: CheckedContinuation<Data?, Never>?
+
+    func start() async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                if self.session.inputs.isEmpty {
+                    guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+                          let input = try? AVCaptureDeviceInput(device: device),
+                          self.session.canAddInput(input), self.session.canAddOutput(self.output) else {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    self.session.beginConfiguration()
+                    self.session.sessionPreset = .photo
+                    self.session.addInput(input)
+                    self.session.addOutput(self.output)
+                    self.session.commitConfiguration()
+                }
+                if !self.session.isRunning { self.session.startRunning() }
+                continuation.resume(returning: self.session.isRunning)
+            }
+        }
+    }
+
+    func stop() {
+        queue.async {
+            if self.session.isRunning { self.session.stopRunning() }
+            self.finish(nil)
+        }
+    }
+
+    func photo(rotation: CGFloat) async -> Data? {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                guard self.session.isRunning, self.pending == nil else { continuation.resume(returning: nil); return }
+                self.pending = continuation
+                if let connection = self.output.connection(with: .video), connection.isVideoRotationAngleSupported(rotation) {
+                    connection.videoRotationAngle = rotation
+                }
+                let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
+                settings.photoQualityPrioritization = .speed
+                self.output.capturePhoto(with: settings, delegate: self)
+            }
+        }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: (any Error)?) {
+        let data = error == nil ? photo.fileDataRepresentation() : nil
+        queue.async { self.finish(data) }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: (any Error)?) {
+        if error != nil { queue.async { self.finish(nil) } }
+    }
+
+    private func finish(_ data: Data?) {
+        let continuation = pending
+        pending = nil
+        continuation?.resume(returning: data)
     }
 }

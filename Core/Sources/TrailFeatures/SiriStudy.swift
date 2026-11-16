@@ -37,7 +37,7 @@ public enum SiriStudy {
             group.addTask {
                 do {
                     let client = LiveStudyClient.client
-                    guard try await client.connection() != nil else { return waiting }
+                    if try await client.connection() == nil { _ = try await client.connect() }
                     try await client.flush(true)
                     while !Task.isCancelled {
                         if let message = try await LiveStudyClient.siriAnswer(event: event, command: command), !message.isRunning {

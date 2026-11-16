@@ -28,6 +28,7 @@ struct CaptureFeature {
         case binding(BindingAction<State>)
         case setVision(Bool)
         case load(Data)
+        case reset
         case crop(CGRect)
         case recognized(UUID, PreparedPhoto)
         case recognitionFailed(UUID, String)
@@ -67,6 +68,9 @@ struct CaptureFeature {
                     return recognize(&state, data: data, crop: crop)
                 }
                 return .none
+            case .reset:
+                state = State()
+                return .cancel(id: CancelID.recognition)
             case .load(let data):
                 state.source = data
                 state.cropRect = nil
@@ -90,7 +94,8 @@ struct CaptureFeature {
                 state.selectedByVision = nil
                 state.contextFromVision = nil
                 state.isRecognizing = false
-                return .none
+                state.text = image.blocks.map(\.text).joined(separator: "\n")
+                return .send(.submit)
             case let .recognitionFailed(id, error):
                 guard state.requestId == id else { return .none }
                 state.isRecognizing = false
@@ -112,10 +117,9 @@ struct CaptureFeature {
                 }
                 return .none
             case .submit:
-                guard !state.isSaving, !state.isRecognizing, let image = state.preview,
-                      !state.useVision || state.text.nonBlank != nil else { return .none }
+                guard !state.isSaving, !state.isRecognizing, let image = state.preview else { return .none }
                 let text = state.text.nonBlank ?? ""
-                let engine = state.useVision ? "apple_vision" : (text.isEmpty ? "model" : "none")
+                let engine = text.isEmpty ? "model" : (state.useVision ? "apple_vision" : "none")
                 let context = PhotoContext(photoId: uuid().uuidString.lowercased(), sceneCategory: state.category,
                                            imageWidth: image.width, imageHeight: image.height, ocrEngine: engine,
                                            ocrBlocks: image.blocks, selectedBlockIds: state.selection?.selectedBlockIds ?? [])

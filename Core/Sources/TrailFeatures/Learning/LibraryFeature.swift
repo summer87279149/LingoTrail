@@ -16,6 +16,7 @@ struct LibraryFeature {
         var isLoading = true
         var error: String?
         var isFlushing = false
+        var isConnectingAutomatically = false
         var shortcutResult: String?
         var waitForShortcutSave = false
     }
@@ -25,6 +26,8 @@ struct LibraryFeature {
         case start
         case clearError
         case loadedConnection(MacConnection?)
+        case connectAutomatically
+        case automaticConnectionFinished(MacConnection?)
         case reload
         case loadedStudies([LocalStudy])
         case failed(String)
@@ -60,16 +63,21 @@ struct LibraryFeature {
                 return .none
             case .start:
                 state.isFlushing = false
+                state.isConnectingAutomatically = false
                 return .merge(
-                    .run { [study] send in
-                        do { await send(.loadedConnection(try await study.connection())) }
-                        catch { await send(.failed(shownError(error, fallback: "配对信息读取失败。"))) }
+                    .run { send in
                         await send(.reload)
-                        await send(.flush(force: true))
+                        await send(.connectAutomatically)
                     },
                     .run { [study] send in
                         for await _ in study.watchNetwork() {
+                            await send(.connectAutomatically)
                             await send(.flush(force: true))
+                        }
+                    },
+                    .run { [clock] send in
+                        for await _ in clock.timer(interval: .seconds(5)) {
+                            await send(.connectAutomatically)
                         }
                     },
                     .run { [clock] send in
@@ -78,6 +86,18 @@ struct LibraryFeature {
                         }
                     }
                 )
+            case .connectAutomatically:
+                guard state.mac == nil, !state.isConnectingAutomatically else { return .none }
+                state.isConnectingAutomatically = true
+                return .run { [study] send in
+                    let mac = try? await study.connect()
+                    await send(.automaticConnectionFinished(mac))
+                }
+            case .automaticConnectionFinished(let mac):
+                state.isConnectingAutomatically = false
+                guard let mac else { return .none }
+                state.mac = mac
+                return .send(.flush(force: true))
             case .loadedConnection(let mac):
                 state.mac = mac
                 return .none
@@ -113,7 +133,7 @@ struct LibraryFeature {
                     state.waitForShortcutSave = false
                     state.shortcutResult = "已在手机暂存，会发到 Mac。"
                 }
-                return .send(.reload)
+                return .merge(.send(.reload), .send(.flush(force: true)), .send(.connectAutomatically))
             case .capture(.presented(.submitFailed(let error))) where state.waitForShortcutSave:
                 state.waitForShortcutSave = false
                 state.shortcutResult = error
