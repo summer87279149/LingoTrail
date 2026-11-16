@@ -127,7 +127,7 @@ struct StudyDetailView: View {
 
     private var sourceCard: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Label(item.input.contextPayload.sceneCategory == .other ? "照片原文" : item.input.contextPayload.sceneCategory.title,
+            Label(item.input.contextPayload.map { $0.sceneCategory == .other ? "照片原文" : $0.sceneCategory.title } ?? (item.input.selectedText.isEmpty ? "仅提问" : "Siri 提问"),
                   systemImage: "text.below.photo")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(TrailStyle.accent)

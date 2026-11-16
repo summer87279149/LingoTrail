@@ -51,8 +51,7 @@ actor StudyRepository {
 
     func submit(_ input: StudyInput, jpeg: Data, question: String?) throws -> String {
         let id = newID()
-        let photoID = input.contextPayload.photoId
-        guard UUID(uuidString: photoID) != nil, !jpeg.isEmpty, jpeg.count <= 8 * 1024 * 1024 else {
+        guard let photoID = input.contextPayload?.photoId, UUID(uuidString: photoID) != nil, !jpeg.isEmpty, jpeg.count <= 8 * 1024 * 1024 else {
             throw TrailError.message("照片无法保存，请重新选图。")
         }
         let now = nowInMilliseconds()
@@ -86,15 +85,32 @@ actor StudyRepository {
         return id
     }
 
-    func enqueue(_ draft: CommandDraft, eventID: String, observedRevision: Int?) throws {
+    func submitSiri(original: String?, context: String?, question: String?) throws -> (String, String) {
+        guard original?.nonBlank != nil || question?.nonBlank != nil else {
+            throw TrailError.message("请说出要解释的英文。")
+        }
+        let event = newID()
+        let now = nowInMilliseconds()
+        let input = StudyInput(selectedText: original ?? "", contextText: context)
+        let draft = CommandDraft(type: .createEvent, input: input, question: question, occurredAtMs: now)
         try draft.validate()
-        try db.transaction {
+        return try db.transaction {
+            try db.execute("INSERT INTO local_studies (id, input_json, question, created_at_ms) VALUES (?, ?, ?, ?)",
+                [.text(event), .blob(try APIJSON.encode(input)), SQLValue(question), .integer(now)])
+            return (event, try insert(draft, eventID: event, initialRevision: nil))
+        }
+    }
+
+    @discardableResult
+    func enqueue(_ draft: CommandDraft, eventID: String, observedRevision: Int?) throws -> String {
+        try draft.validate()
+        return try db.transaction {
             let exists = try db.read("SELECT 1 FROM local_studies WHERE id = ?", [.text(eventID)]) { _ in true }
             guard exists.first == true else { throw TrailError.message("找不到这次学习。") }
             let predecessor = try db.read("""
                 SELECT 1 FROM outbox WHERE event_id = ? AND state NOT IN ('acknowledged', 'cancelled') LIMIT 1
                 """, [.text(eventID)]) { _ in true }
-            try insert(draft, eventID: eventID, initialRevision: predecessor.isEmpty ? observedRevision : nil)
+            return try insert(draft, eventID: eventID, initialRevision: predecessor.isEmpty ? observedRevision : nil)
         }
     }
 
@@ -109,12 +125,11 @@ actor StudyRepository {
                     try APIJSON.decode(CommandDraft.self, from: row.required(row.data(0)))
                 }.first
             guard var draft, let original = draft.input,
-                  original.contextPayload.photoId == input.contextPayload.photoId else {
+                  let photo = input.contextPayload, original.contextPayload?.photoId == photo.photoId else {
                 throw TrailError.message("原请求已经开始发送。等 Mac 接收后再改原文。")
             }
             var corrected = input
-            if corrected.contextPayload.ocrEngine == "model" {
-                let photo = corrected.contextPayload
+            if photo.ocrEngine == "model" {
                 corrected.contextPayload = PhotoContext(photoId: photo.photoId, sceneCategory: photo.sceneCategory,
                     imageWidth: photo.imageWidth, imageHeight: photo.imageHeight, ocrEngine: "none",
                     ocrBlocks: [], selectedBlockIds: [])
@@ -130,12 +145,15 @@ actor StudyRepository {
         }
     }
 
-    private func insert(_ draft: CommandDraft, eventID: String, initialRevision: Int?) throws {
+    @discardableResult
+    private func insert(_ draft: CommandDraft, eventID: String, initialRevision: Int?) throws -> String {
+        let id = newID()
         try db.execute("""
             INSERT INTO outbox (command_id, namespace, event_id, local_sequence, command_type, draft_json, initial_revision, created_at_ms)
             VALUES (?, ?, ?, COALESCE((SELECT MAX(local_sequence) FROM outbox WHERE event_id = ?), 0) + 1, ?, ?, ?, ?)
-            """, [.text(newID()), .text(namespace), .text(eventID), .text(eventID), .text(draft.type.rawValue),
+            """, [.text(id), .text(namespace), .text(eventID), .text(eventID), .text(draft.type.rawValue),
                   .blob(try APIJSON.encode(draft)), SQLValue(initialRevision), .integer(nowInMilliseconds())])
+        return id
     }
 
     func nextCommand() throws -> QueuedCommand? {
@@ -202,7 +220,7 @@ actor StudyRepository {
     }
 
     func photoToUpload(for command: QueuedCommand) throws -> PhotoUpload? {
-        guard command.draft.type == .createEvent, let id = command.draft.input?.contextPayload.photoId else { return nil }
+        guard command.draft.type == .createEvent, let id = command.draft.input?.contextPayload?.photoId else { return nil }
         return try db.read("SELECT relative_path, sha256, state FROM intake_files WHERE file_id = ?", [.text(id)]) { row in
             guard row.text(2) != "received" else { return nil }
             let name = try row.required(row.text(0))
@@ -230,7 +248,7 @@ actor StudyRepository {
                 """, [.integer(Int64(receipt.resultingRevision)), .integer(nowInMilliseconds()), .text(command.id)])
         }
 
-        if let photoID = command.draft.input?.contextPayload.photoId, command.draft.type == .createEvent {
+        if let photoID = command.draft.input?.contextPayload?.photoId, command.draft.type == .createEvent {
             try? cleanReceivedPhoto(photoID)
         }
     }

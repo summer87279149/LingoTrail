@@ -41,6 +41,7 @@ struct LibraryFeature {
         case resolve(String, String, Int, Bool)
         case cancelRejected(String)
         case shortcut(String?)
+        case openSiriStudy(String)
     }
 
     private enum CancelID { case reload }
@@ -171,6 +172,12 @@ struct LibraryFeature {
                 return write { [study] in try await study.resolveConflict(command, event, revision, retry) }
             case .cancelRejected(let command):
                 return write { [study] in try await study.cancelRejected(command) }
+            case .openSiriStudy(let id):
+                state.capture = nil
+                state.connection = nil
+                state.showDiscarded = false
+                state.pendingNavigation = id
+                return .send(.reload)
             case .shortcut(let question):
                 state.shortcutResult = nil
                 guard state.capture?.isSaving != true else {

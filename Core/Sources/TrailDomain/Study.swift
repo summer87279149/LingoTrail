@@ -45,7 +45,7 @@ package enum APIJSON {
 }
 
 package struct StudyInput: Codable, Sendable {
-    package init(selectedText: String, contextText: String?, sceneDescription: String? = nil, sceneDescriptionOrigin: String? = nil, sourceTitle: String? = nil, inputLanguage: String? = nil, contextPayload: PhotoContext) {
+    package init(selectedText: String, contextText: String?, sceneDescription: String? = nil, sceneDescriptionOrigin: String? = nil, sourceTitle: String? = nil, inputLanguage: String? = nil, contextPayload: PhotoContext? = nil) {
         self.selectedText = selectedText
         self.contextText = contextText
         self.sceneDescription = sceneDescription
@@ -62,10 +62,10 @@ package struct StudyInput: Codable, Sendable {
     package var sourceTitle: String?
     package var inputLanguage: String?
     package var payloadVersion = 1
-    package var contextPayload: PhotoContext
+    package var contextPayload: PhotoContext?
 
     package func validate(allowAwaitingPhotoText: Bool = false) throws {
-        guard (allowAwaitingPhotoText && contextPayload.ocrEngine == "model") || !selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard contextPayload == nil || (allowAwaitingPhotoText && contextPayload?.ocrEngine == "model") || !selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw TrailError.message("请先选中或输入一句原文。")
         }
         guard selectedText.utf8.count <= 64 * 1024,
@@ -212,10 +212,10 @@ package struct CommandEnvelope: Encodable, Sendable {
         switch draft.type {
         case .createEvent:
             try payload.encode(eventId, forKey: .originEventId)
-            try payload.encode("photo", forKey: .source)
+            try payload.encode(draft.input?.contextPayload == nil ? "siri" : "photo", forKey: .source)
             try payload.encode("comprehension", forKey: .mode)
             try payload.encode(draft.occurredAtMs, forKey: .occurredAtMs)
-            try payload.encode(draft.input?.contextPayload.photoId, forKey: .sourceGroupId)
+            try payload.encode(draft.input?.contextPayload?.photoId, forKey: .sourceGroupId)
             try payload.encode(draft.input, forKey: .input)
             try payload.encodeIfPresent(draft.question, forKey: .question)
         case .ask, .regenerate:

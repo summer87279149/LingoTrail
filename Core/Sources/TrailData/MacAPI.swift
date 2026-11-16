@@ -170,12 +170,12 @@ final class MacAPI: Sendable {
             let selectedText: String?
             let contextText: String?
         }
-        guard let input = command.draft.input else { throw URLError(.cannotParseResponse) }
+        guard let input = command.draft.input, let photo = input.contextPayload else { throw URLError(.cannotParseResponse) }
         let body = try APIJSON.encode(Request(requestId: command.id, question: command.draft.question,
                                               contextText: input.contextText))
         let response: Response
         do {
-            response = try await result(Response.self, for: request("v1/intake/" + input.contextPayload.photoId + "/photo-text",
+            response = try await result(Response.self, for: request("v1/intake/" + photo.photoId + "/photo-text",
                                                                     method: "PUT", body: body))
         } catch let error as APIError where [404, 405, 501].contains(error.status) {
             throw APIError(status: 422, code: "photo_text_unavailable")

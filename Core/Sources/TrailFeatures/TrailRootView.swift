@@ -1,4 +1,7 @@
+import AppIntents
 import ComposableArchitecture
+import CryptoKit
+import Foundation
 import SwiftUI
 import TrailDomain
 
@@ -13,6 +16,31 @@ public struct TrailRootView: View {
     public static func askAboutSelection(question: String?) async -> String {
         await applicationStore.send(.shortcut(question)).finish()
         return applicationStore.shortcutResult ?? "请打开 LingoTrail 查看。"
+    }
+
+    public static func openSiriStudy(_ id: String) {
+        applicationStore.send(.openSiriStudy(id))
+    }
+
+    public static func askAboutSiriSelection(_ target: SiriStudyTarget, question: String?) async throws -> SiriStudy.Answer? {
+        guard let capture = applicationStore.capture, !capture.isRecognizing,
+              target.id == selectionID(photo: capture.requestId, text: capture.text, context: capture.context),
+              let original = capture.text.nonBlank else { return nil }
+        return try await SiriStudy.ask(original: original, context: capture.context.nonBlank,
+                                      question: question?.nonBlank ?? capture.question.nonBlank)
+    }
+
+    static func siriTargets(_ ids: [String]) -> [SiriStudyTarget] {
+        let captureID = applicationStore.capture.flatMap { selectionID(photo: $0.requestId, text: $0.text, context: $0.context) }
+        let records = Set(applicationStore.studies.filter { !$0.isDiscarded }.map(\.id))
+        return ids.filter { $0 == captureID || records.contains($0) }.map(SiriStudyTarget.init(id:))
+    }
+
+    private static func selectionID(photo: UUID?, text: String, context: String) -> String? {
+        guard let photo, text.nonBlank != nil else { return nil }
+        let bytes = Data((text + "\0" + context).utf8)
+        let fingerprint = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        return "selection:" + photo.uuidString + ":" + fingerprint
     }
 
     public var body: some View {
@@ -42,6 +70,7 @@ public struct TrailRootView: View {
             .navigationDestination(for: String.self) { id in
                 if let item = store.studies.first(where: { $0.id == id }) {
                     StudyDetailView(item: item, isPaired: store.mac != nil, store: store)
+                        .appEntityIdentifier(EntityIdentifier(for: SiriStudyTarget.self, identifier: item.id))
                 }
             }
             .refreshable {
@@ -51,7 +80,7 @@ public struct TrailRootView: View {
         }
         .tint(TrailStyle.accent)
         .fullScreenCover(item: $store.scope(state: \.capture, action: \.capture)) { capture in
-            CaptureView(store: capture)
+            captureWithSiriContext(capture)
         }
         .sheet(item: $store.scope(state: \.connection, action: \.connection)) { connection in
             ConnectionView(store: connection)
@@ -63,6 +92,16 @@ public struct TrailRootView: View {
         }
         .task(id: scenePhase == .active) {
             if scenePhase == .active { await store.send(.start).finish() }
+        }
+    }
+
+    @ViewBuilder
+    private func captureWithSiriContext(_ capture: StoreOf<CaptureFeature>) -> some View {
+        if let id = Self.selectionID(photo: capture.requestId, text: capture.text, context: capture.context) {
+            CaptureView(store: capture)
+                .appEntityIdentifier(EntityIdentifier(for: SiriStudyTarget.self, identifier: id))
+        } else {
+            CaptureView(store: capture)
         }
     }
 

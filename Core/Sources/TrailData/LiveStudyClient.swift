@@ -3,12 +3,44 @@ import Network
 import TrailDomain
 
 package enum LiveStudyClient {
+    private static let service = Service()
+
+    package static func askSiri(original: String?, context: String?, question: String?) async throws -> (String, String) {
+        try await service.storage().submitSiri(original: original, context: context, question: question)
+    }
+
+    package static func followUp(event: String, message: String, question: String) async throws -> String {
+        let repository = try await service.storage()
+        guard let current = try await repository.studies().first(where: { $0.id == event }),
+              let snapshot = current.snapshot, let input = snapshot.currentInput else {
+            throw TrailError.message("请先打开这条学习记录。")
+        }
+        return try await repository.enqueue(.init(type: .ask, question: question, inputVersion: input.version,
+            replyToMessageId: message), eventID: event, observedRevision: snapshot.event.revision)
+    }
+
+    package static func readSiriAnswer(event: String, message: String) async throws -> StudyMessage? {
+        guard let mac = try MacKeychain.load() else { return nil }
+        let snapshot = try await MacAPI(mac).event(event)
+        try await service.storage().saveSnapshot(snapshot)
+        return snapshot.messages.first { $0.id == message && $0.role == "assistant" }
+    }
+
+    package static func siriAnswer(event: String, command: String) async throws -> StudyMessage? {
+        guard let mac = try MacKeychain.load() else { return nil }
+        let api = MacAPI(mac)
+        guard let receipt = try await api.receipt(for: command),
+              let messageID = receipt.messageId, receipt.eventId == event else { return nil }
+        let snapshot = try await api.event(event)
+        try await service.storage().saveSnapshot(snapshot)
+        return snapshot.messages.first { $0.id == messageID }
+    }
+
     package static var client: StudyClient {
-        let service = Service()
         return StudyClient(
             list: { try await service.storage().studies() },
             submit: { try await service.storage().submit($0, jpeg: $1, question: $2) },
-            enqueue: { try await service.storage().enqueue($0, eventID: $1, observedRevision: $2) },
+            enqueue: { _ = try await service.storage().enqueue($0, eventID: $1, observedRevision: $2) },
             supplyOriginal: { try await service.storage().supplyOriginal($0, input: $1) },
             flush: { try await service.flush(force: $0) },
             refresh: { try await service.refresh($0) },
@@ -91,7 +123,7 @@ private actor Service {
                     }
                     let reading: PhotoText?
                     if command.body == nil, let input = command.draft.input,
-                       command.draft.type == .createEvent, input.contextPayload.ocrEngine == "model",
+                       command.draft.type == .createEvent, input.contextPayload?.ocrEngine == "model",
                        input.selectedText.nonBlank == nil {
                         guard let result = try await api.readPhoto(command) else {
                             try await store.rememberFailure(command, message: "Mac 正在用模型读图。", code: "reading_photo", needsAttention: false)
