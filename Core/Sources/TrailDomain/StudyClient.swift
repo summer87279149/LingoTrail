@@ -11,8 +11,7 @@ package struct StudyClient: Sendable {
     package var resolveConflict: @Sendable (String, String, Int, Bool) async throws -> Void
     package var cancelRejected: @Sendable (String) async throws -> Void
     package var connection: @Sendable () async throws -> MacConnection?
-    package var pair: @Sendable (String, String?) async throws -> MacConnection
-    package var updateAddress: @Sendable (String) async throws -> MacConnection
+    package var connect: @Sendable () async throws -> MacConnection
     package var watchNetwork: @Sendable () -> AsyncStream<Void>
 
     package init(
@@ -26,8 +25,7 @@ package struct StudyClient: Sendable {
         resolveConflict: @escaping @Sendable (String, String, Int, Bool) async throws -> Void,
         cancelRejected: @escaping @Sendable (String) async throws -> Void,
         connection: @escaping @Sendable () async throws -> MacConnection?,
-        pair: @escaping @Sendable (String, String?) async throws -> MacConnection,
-        updateAddress: @escaping @Sendable (String) async throws -> MacConnection,
+        connect: @escaping @Sendable () async throws -> MacConnection,
         watchNetwork: @escaping @Sendable () -> AsyncStream<Void>
     ) {
         self.list = list
@@ -40,8 +38,7 @@ package struct StudyClient: Sendable {
         self.resolveConflict = resolveConflict
         self.cancelRejected = cancelRejected
         self.connection = connection
-        self.pair = pair
-        self.updateAddress = updateAddress
+        self.connect = connect
         self.watchNetwork = watchNetwork
     }
 }

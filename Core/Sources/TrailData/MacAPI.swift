@@ -1,5 +1,4 @@
 import Foundation
-import Security
 import TrailDomain
 
 struct APIError: LocalizedError {
@@ -8,7 +7,7 @@ struct APIError: LocalizedError {
 
     var errorDescription: String? {
         switch (status, code) {
-        case (401, _): "配对已失效，请和同一台 Mac 重新配对。"
+        case (401, _): "Mac 还没开启 Ponte 直连。"
         case (409, "revision_conflict"): "另一台设备改过这条学习记录。请选择要保留的内容。"
         case (409, _): "Mac 上的记录状态已变。请核对后再操作。"
         case (_, "photo_text_unavailable"): "这台 Mac 暂时不支持模型读图。可以手动补一句原文。"
@@ -20,29 +19,7 @@ struct APIError: LocalizedError {
     }
 }
 
-final class PinnedSessionDelegate: NSObject, URLSessionTaskDelegate {
-    let address: URL
-    let fingerprint: String
-
-    init(address: URL, fingerprint: String) {
-        self.address = address
-        self.fingerprint = fingerprint
-    }
-
-    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge)
-        async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
-        let protection = challenge.protectionSpace
-        guard protection.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-              protection.host.caseInsensitiveCompare(address.host ?? "") == .orderedSame,
-              protection.port == (address.port ?? 443),
-              let trust = protection.serverTrust,
-              let leaf = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first,
-              sha256(SecCertificateCopyData(leaf) as Data) == fingerprint else {
-            return (.cancelAuthenticationChallenge, nil)
-        }
-        return (.useCredential, URLCredential(trust: trust))
-    }
-
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest) async -> URLRequest? {
         nil
@@ -52,23 +29,18 @@ final class PinnedSessionDelegate: NSObject, URLSessionTaskDelegate {
 final class MacAPI: Sendable {
     private let session: URLSession
     private let address: URL
-    private let token: String?
+    private let namespace: String
 
-    init(address: URL, fingerprint: String, token: String? = nil) {
+    init(address: URL, namespace: String) {
         self.address = address
-        self.token = token
+        self.namespace = namespace
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.urlCredentialStorage = nil
         config.urlCache = nil
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 300
-        session = URLSession(configuration: config, delegate: PinnedSessionDelegate(address: address, fingerprint: fingerprint),
-                             delegateQueue: nil)
-    }
-
-    convenience init(_ mac: PairedMac) {
-        self.init(address: mac.address, fingerprint: mac.certificateSha256, token: mac.accessToken)
+        session = URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
     }
 
     deinit { session.finishTasksAndInvalidate() }
@@ -77,7 +49,7 @@ final class MacAPI: Sendable {
         var request = URLRequest(url: address.appending(path: path))
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
+        request.setValue(namespace, forHTTPHeaderField: "X-LingoTrail-Library")
         if let body {
             request.httpBody = body
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -100,40 +72,16 @@ final class MacAPI: Sendable {
         let protocolVersion: Int
         let serviceId: String
         let writable: Bool
+        let ponteDirect: Bool?
     }
 
-    func health(serviceID: String) async throws -> Health {
+    func health() async throws -> Health {
         let health = try await result(Health.self, for: request("v1/health"))
-        guard health.protocolVersion == 1, health.serviceId.lowercased() == serviceID.lowercased() else {
-            throw TrailError.message("连接到的服务与配对码不一致。")
+        guard health.protocolVersion == 1, health.ponteDirect == true, UUID(uuidString: health.serviceId) != nil else {
+            throw TrailError.message("这台 Mac 还没开启 LingoTrail 的 Ponte 直连。")
         }
+        guard health.writable else { throw TrailError.message("Mac 暂时无法写入学习记录。") }
         return health
-    }
-
-    func pair(code: PairingCode, namespace: String) async throws -> PairedMac {
-        struct Request: Encodable {
-            let protocolVersion = 1
-            let serviceId: String
-            let originNamespace: String
-            let pairingToken: String
-            let deviceName = "LingoTrail"
-        }
-        struct Response: Decodable {
-            let serviceId: String
-            let originNamespace: String
-            let accessToken: String
-        }
-        _ = try await health(serviceID: code.serviceId)
-        let body = try APIJSON.encode(Request(serviceId: code.serviceId, originNamespace: namespace,
-                                              pairingToken: code.pairingToken))
-        let response = try await result(Response.self, for: request("v1/pair", method: "POST", body: body))
-        guard response.serviceId.lowercased() == code.serviceId.lowercased(),
-              response.originNamespace == namespace, response.accessToken.nonBlank != nil,
-              response.accessToken.utf8.allSatisfy({ (33...126).contains($0) }) else {
-            throw TrailError.message("Mac 返回的配对凭据无效。")
-        }
-        return PairedMac(serviceId: code.serviceId.lowercased(), address: address,
-                         certificateSha256: code.fingerprint, accessToken: response.accessToken)
     }
 
     func upload(_ photo: StudyRepository.PhotoUpload) async throws {

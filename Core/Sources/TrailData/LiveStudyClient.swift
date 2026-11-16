@@ -20,15 +20,14 @@ package enum LiveStudyClient {
     }
 
     package static func readSiriAnswer(event: String, message: String) async throws -> StudyMessage? {
-        guard let mac = try MacKeychain.load() else { return nil }
-        let snapshot = try await MacAPI(mac).event(event)
+        guard let api = try await service.connectedAPI() else { return nil }
+        let snapshot = try await api.event(event)
         try await service.storage().saveSnapshot(snapshot)
         return snapshot.messages.first { $0.id == message && $0.role == "assistant" }
     }
 
     package static func siriAnswer(event: String, command: String) async throws -> StudyMessage? {
-        guard let mac = try MacKeychain.load() else { return nil }
-        let api = MacAPI(mac)
+        guard let api = try await service.connectedAPI() else { return nil }
         guard let receipt = try await api.receipt(for: command),
               let messageID = receipt.messageId, receipt.eventId == event else { return nil }
         let snapshot = try await api.event(event)
@@ -47,9 +46,8 @@ package enum LiveStudyClient {
             observe: { try await service.observe($0, didUpdate: $1) },
             resolveConflict: { try await service.storage().resolveConflict($0, eventID: $1, revision: $2, retry: $3) },
             cancelRejected: { try await service.storage().cancelRejected($0) },
-            connection: { try MacKeychain.load()?.display },
-            pair: { try await service.pair($0, alternateAddress: $1) },
-            updateAddress: { try await service.updateAddress($0) },
+            connection: { await service.connection() },
+            connect: { try await service.connect() },
             watchNetwork: networkChanges
         )
     }
@@ -69,7 +67,8 @@ package enum LiveStudyClient {
 private actor Service {
     private var repository: StudyRepository?
     private var isFlushing = false
-    private var isPairing = false
+    private let address = URL(string: "http://macmini.sgponte:8792")!
+    private let connectedKey = "LingoTrail.PonteConnected.v1"
 
     func storage() throws -> StudyRepository {
         if let repository { return repository }
@@ -79,38 +78,33 @@ private actor Service {
         return opened
     }
 
-    func pair(_ text: String, alternateAddress: String?) async throws -> MacConnection {
-        guard !isPairing else { throw TrailError.message("正在连接 Mac，请稍等。") }
-        isPairing = true
-        defer { isPairing = false }
-        let code = try PairingCode.parse(text)
-        let store = try storage()
-        try await store.checkServiceID(code.serviceId.lowercased())
-        let address = try PairingCode.httpsAddress(alternateAddress ?? code.address)
-        let result = try await MacAPI(address: address, fingerprint: code.fingerprint).pair(code: code, namespace: store.namespace)
-        try await store.bindServiceID(result.serviceId)
-        try MacKeychain.save(result)
-        try await store.retryAfterPairing()
-        return result.display
+    func connection() -> MacConnection? {
+        guard UserDefaults.standard.bool(forKey: connectedKey) else { return nil }
+        return MacConnection(address: address.absoluteString)
     }
 
-    func updateAddress(_ address: String) async throws -> MacConnection {
-        guard !isPairing, var mac = try MacKeychain.load() else { throw TrailError.message("请先扫描 Mac 配对码。") }
-        isPairing = true
-        defer { isPairing = false }
-        mac.address = try PairingCode.httpsAddress(address)
-        _ = try await MacAPI(mac).health(serviceID: mac.serviceId)
-        try MacKeychain.save(mac)
-        return mac.display
+    func connectedAPI() throws -> MacAPI? {
+        guard connection() != nil else { return nil }
+        return MacAPI(address: address, namespace: try storage().namespace)
+    }
+
+    func connect() async throws -> MacConnection {
+        let store = try storage()
+        let health = try await MacAPI(address: address, namespace: store.namespace).health()
+        let id = health.serviceId.lowercased()
+        try await store.checkServiceID(id)
+        try await store.bindServiceID(id)
+        try await store.retryAfterPairing()
+        UserDefaults.standard.set(true, forKey: connectedKey)
+        return MacConnection(address: address.absoluteString)
     }
 
     func flush(force: Bool) async throws {
-        guard !isFlushing, let mac = try MacKeychain.load() else { return }
+        guard !isFlushing, let api = try connectedAPI() else { return }
         isFlushing = true
         defer { isFlushing = false }
         let store = try storage()
         if force { try await store.retryWaiting() }
-        let api = MacAPI(mac)
         while let command = try await store.nextCommand() {
             try Task.checkCancellation()
             do {
@@ -161,15 +155,14 @@ private actor Service {
     }
 
     func refresh(_ id: String) async throws {
-        guard let mac = try MacKeychain.load() else { return }
+        guard let api = try connectedAPI() else { return }
         let store = try storage()
-        let snapshot = try await MacAPI(mac).event(id)
+        let snapshot = try await api.event(id)
         try await store.saveSnapshot(snapshot)
     }
 
     func observe(_ id: String, didUpdate: @escaping @Sendable () async -> Void) async throws {
-        guard let mac = try MacKeychain.load() else { return }
-        let api = MacAPI(mac)
+        guard let api = try connectedAPI() else { return }
         let store = try storage()
         try await store.saveSnapshot(api.event(id))
         await didUpdate()
@@ -180,12 +173,7 @@ private actor Service {
         }
     }
 
-    private static func connectionError(_ error: URLError) -> String {
-        switch error.code {
-        case .serverCertificateUntrusted, .serverCertificateHasBadDate, .secureConnectionFailed, .userCancelledAuthentication:
-            "无法核对 Mac 的证书。请重新扫描配对码。"
-        default:
-            "暂时连不上 Mac。手机已保留内容。"
-        }
+    private static func connectionError(_: URLError) -> String {
+        "Ponte 暂时连不上 Mac。手机已保留内容。"
     }
 }
