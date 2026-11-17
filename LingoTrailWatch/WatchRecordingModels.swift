@@ -29,6 +29,15 @@ struct WatchSegmentRecord: Codable, Identifiable, Equatable, Sendable {
     var lastError: String?
 }
 
+nonisolated struct PartialSegmentSidecar: Codable, Sendable {
+    let segmentId: String
+    let sessionId: String
+    let index: Int
+    let startMs: Int64
+    let startedAtMs: Int64
+    var bookmarksMs: [Int64]
+}
+
 enum WatchRecorderPhase: Equatable, Sendable {
     case idle
     case recording(sessionId: String)

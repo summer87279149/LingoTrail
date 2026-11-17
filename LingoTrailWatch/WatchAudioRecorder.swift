@@ -17,6 +17,7 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
         let startMs: Int64
         let endMs: Int64
         let durationMs: Int64
+        let startedAtMs: Int64
         let sampleCount: Int64
         let byteCount: Int64
         let sha256: String
@@ -37,6 +38,8 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
     private var currentFile: AVAudioFile?
     private var currentSegmentId: String = ""
     private var currentPartialURL: URL?
+    private var currentSidecarURL: URL?
+    private var currentSegmentStartedAtMs: Int64 = 0
     private var segmentIndex: Int = 0
     private var sessionAccumulatedMs: Int64 = 0
     private var currentSegmentOutputFrames: Int64 = 0
@@ -79,6 +82,7 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
             let currentSegMs = Int64(((Double(currentSegmentOutputFrames) / Self.targetSampleRate) * 1000.0).rounded())
             let totalMs = sessionAccumulatedMs + currentSegMs
             bookmarks.append(totalMs)
+            persistCurrentSidecar()
             return totalMs
         }
     }
@@ -175,9 +179,26 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
         }
     }
 
+    private func persistCurrentSidecar() {
+        guard let sidecarURL = currentSidecarURL, !currentSegmentId.isEmpty else { return }
+        let sidecar = PartialSegmentSidecar(
+            segmentId: currentSegmentId,
+            sessionId: sessionId,
+            index: segmentIndex,
+            startMs: sessionAccumulatedMs,
+            startedAtMs: currentSegmentStartedAtMs,
+            bookmarksMs: bookmarks
+        )
+        if let data = try? JSONEncoder().encode(sidecar) {
+            try? data.write(to: sidecarURL, options: .atomic)
+        }
+    }
+
     private func openNewSegmentFile() throws {
         let segID = UUID().uuidString.lowercased()
         let partialURL = directory.appending(path: "\(segID).partial.m4a")
+        let sidecarURL = directory.appending(path: "\(segID).partial.meta.json")
+        let startedAtMs = Int64((Date().timeIntervalSince1970 * 1000).rounded())
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVSampleRateKey: Self.targetSampleRate,
@@ -195,9 +216,13 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
             self.currentFile = file
             self.currentSegmentId = segID
             self.currentPartialURL = partialURL
+            self.currentSidecarURL = sidecarURL
+            self.currentSegmentStartedAtMs = startedAtMs
             self.currentSegmentOutputFrames = 0
+            persistCurrentSidecar()
         } catch {
             try? FileManager.default.removeItem(at: partialURL)
+            try? FileManager.default.removeItem(at: sidecarURL)
             throw NSError(domain: "LingoTrailWatch", code: 1008, userInfo: [
                 NSLocalizedDescriptionKey: "无法创建 16kHz 单声道 32kbps AAC 录音文件（\(error.localizedDescription)）。"
             ])
@@ -206,9 +231,17 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
 
     private func sealActiveSegment(interrupted: Bool) {
         guard let audioFile = currentFile, let partialURL = currentPartialURL else { return }
+        let sidecarURL = currentSidecarURL
+        let segStartedAtMs = currentSegmentStartedAtMs > 0
+            ? currentSegmentStartedAtMs
+            : Int64((Date().timeIntervalSince1970 * 1000).rounded())
         audioFile.close()
         currentFile = nil
         currentPartialURL = nil
+        currentSidecarURL = nil
+        if let sidecarURL {
+            try? FileManager.default.removeItem(at: sidecarURL)
+        }
 
         guard currentSegmentOutputFrames > 0 else {
             try? FileManager.default.removeItem(at: partialURL)
@@ -218,7 +251,7 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
         let segDurationMs = max(1, Int64(((Double(currentSegmentOutputFrames) / Self.targetSampleRate) * 1000.0).rounded()))
         let startMs = sessionAccumulatedMs
         let endMs = startMs + segDurationMs
-        let segBookmarks = bookmarks.filter { $0 >= startMs && $0 <= endMs }
+        let segBookmarks = bookmarks.filter { $0 >= (startMs - 15_000) && $0 <= (endMs + 15_000) }
         let m4aName = "\(currentSegmentId).m4a"
         let finalURL = directory.appending(path: m4aName)
 
@@ -233,6 +266,7 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
                 startMs: startMs,
                 endMs: endMs,
                 durationMs: segDurationMs,
+                startedAtMs: segStartedAtMs,
                 sampleCount: max(1, currentSegmentOutputFrames),
                 byteCount: bytes,
                 sha256: sha,
@@ -265,7 +299,10 @@ final class WatchRecorderController {
     private var timer: Timer?
     private var sessionOffsetMs: Int64 = 0
     private var nextSegmentIndex: Int = 0
+    private var isRequestingPermission = false
     private var interruptionObserver: NSObjectProtocol?
+    private var mediaResetObserver: NSObjectProtocol?
+    private var engineConfigObserver: NSObjectProtocol?
     #if targetEnvironment(simulator)
     private var simulatorFeedTimer: Timer?
     private var simulatorWAVFile: AVAudioFile?
@@ -314,6 +351,31 @@ final class WatchRecorderController {
             }
         }
 
+        mediaResetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleAudioInterruption(rawType: 1)
+            }
+        }
+
+        engineConfigObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let changedEngineID = (note.object as? AVAudioEngine).map(ObjectIdentifier.init)
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let activeEngine = self.engine,
+                      changedEngineID == nil || changedEngineID == ObjectIdentifier(activeEngine),
+                      !activeEngine.isRunning else { return }
+                self.handleAudioInterruption(rawType: 1)
+            }
+        }
+
         #if targetEnvironment(simulator)
         Self.activeSimController = self
         CFNotificationCenterAddObserver(
@@ -335,16 +397,23 @@ final class WatchRecorderController {
         if let obs = interruptionObserver {
             NotificationCenter.default.removeObserver(obs)
         }
+        if let obs = mediaResetObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = engineConfigObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     func startNewSession() {
+        guard !isRequestingPermission else { return }
         statusMessage = nil
         let newSessionID = UUID().uuidString.lowercased()
         sessionOffsetMs = 0
         nextSegmentIndex = 0
         bookmarkCount = 0
         elapsedMs = 0
-        beginEngineCapture(sessionId: newSessionID)
+        requestPermissionAndCapture(sessionId: newSessionID)
     }
 
     func pause() {
@@ -355,6 +424,7 @@ final class WatchRecorderController {
     }
 
     func resume() {
+        guard !isRequestingPermission else { return }
         let sessionId: String
         switch phase {
         case .paused(let sid), .interrupted(let sid, _):
@@ -363,7 +433,37 @@ final class WatchRecorderController {
             return
         }
         statusMessage = nil
-        beginEngineCapture(sessionId: sessionId)
+        requestPermissionAndCapture(sessionId: sessionId)
+    }
+
+    private func requestPermissionAndCapture(sessionId: String) {
+        #if targetEnvironment(simulator)
+        if let simWAVPath = ProcessInfo.processInfo.environment["LINGOTRAIL_WATCH_SIM_WAV_PATH"],
+           !simWAVPath.isEmpty {
+            beginEngineCapture(sessionId: sessionId)
+            return
+        }
+        #endif
+        switch AVAudioApplication.shared.recordPermission {
+        case .granted:
+            beginEngineCapture(sessionId: sessionId)
+        case .denied:
+            statusMessage = "请在手表设置中允许 LingoTrail 使用麦克风。"
+        case .undetermined:
+            isRequestingPermission = true
+            Task { @MainActor [weak self] in
+                let granted = await AVAudioApplication.requestRecordPermission()
+                guard let self else { return }
+                self.isRequestingPermission = false
+                if granted {
+                    self.beginEngineCapture(sessionId: sessionId)
+                } else {
+                    self.statusMessage = "请在手表设置中允许 LingoTrail 使用麦克风。"
+                }
+            }
+        @unknown default:
+            beginEngineCapture(sessionId: sessionId)
+        }
     }
 
     func stopSession() {
@@ -565,7 +665,7 @@ final class WatchRecorderController {
                 state: out.interrupted ? .interrupted : .sealed,
                 transferFinished: false,
                 phoneReceiptConfirmed: false,
-                createdAtMs: Int64((Date().timeIntervalSince1970 * 1000).rounded()),
+                createdAtMs: out.startedAtMs,
                 lastError: nil
             )
             do {

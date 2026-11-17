@@ -29,7 +29,8 @@ final class WatchTransferCoordinator: NSObject, WCSessionDelegate {
         let activeTransfers = Set(
             WCSession.default.outstandingFileTransfers.compactMap { $0.file.metadata?["file_id"] as? String }
         )
-        for segment in segments {
+        store.reconcileActiveTransfers(activeTransfers)
+        for segment in store.pendingDeliverySegments {
             guard !segment.transferFinished,
                   !activeTransfers.contains(segment.id),
                   let rel = segment.relativePath else { continue }

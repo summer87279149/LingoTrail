@@ -72,14 +72,22 @@ final class WatchSegmentStore {
         directory.appending(path: "\(segmentId).partial.m4a")
     }
 
+    func sidecarURL(for segmentId: String) -> URL {
+        directory.appending(path: "\(segmentId).partial.meta.json")
+    }
+
     func addSealedSegment(_ record: WatchSegmentRecord) throws {
         guard record.byteCount <= Self.maxSingleSegmentBytes else {
+            if let rel = record.relativePath {
+                try? FileManager.default.removeItem(at: directory.appending(path: rel))
+            }
             throw NSError(domain: "LingoTrailWatch", code: 1003, userInfo: [
                 NSLocalizedDescriptionKey: "单段录音超过 16 MB 上限。"
             ])
         }
         segments.removeAll { $0.id == record.id }
         segments.append(record)
+        pruneOldAcknowledgedRecords()
         try saveManifest()
     }
 
@@ -146,8 +154,24 @@ final class WatchSegmentStore {
         if let rel = segments[idx].relativePath {
             try? FileManager.default.removeItem(at: directory.appending(path: rel))
         }
+        try? FileManager.default.removeItem(at: sidecarURL(for: id))
         segments.remove(at: idx)
         try? saveManifest()
+    }
+
+    func reconcileActiveTransfers(_ activeTransferIDs: Set<String>) {
+        var changed = false
+        for idx in segments.indices where segments[idx].phoneReceiptConfirmed
+            && !segments[idx].transferFinished
+            && !activeTransferIDs.contains(segments[idx].id) {
+            segments[idx].transferFinished = true
+            cleanLocalCopy(at: idx)
+            changed = true
+        }
+        if changed {
+            pruneOldAcknowledgedRecords()
+            try? saveManifest()
+        }
     }
 
     func purgeAcknowledgedFiles() {
@@ -156,9 +180,22 @@ final class WatchSegmentStore {
             cleanLocalCopy(at: idx)
             changed = true
         }
+        if pruneOldAcknowledgedRecords() {
+            changed = true
+        }
         if changed {
             try? saveManifest()
         }
+    }
+
+    @discardableResult
+    private func pruneOldAcknowledgedRecords(maxRetained: Int = 300) -> Bool {
+        let ackedIndices = segments.indices.filter { segments[$0].state == .acknowledged && segments[$0].relativePath == nil }
+        guard ackedIndices.count > maxRetained else { return false }
+        let dropCount = ackedIndices.count - maxRetained
+        let toRemove = Set(ackedIndices.prefix(dropCount))
+        segments = segments.enumerated().compactMap { toRemove.contains($0.offset) ? nil : $0.element }
+        return true
     }
 
     private func cleanLocalCopy(at idx: Int) {
@@ -187,55 +224,71 @@ final class WatchSegmentStore {
             }
 
             if let durationAndFrames = Self.probeDecodableAudio(at: url), durationAndFrames.frames > 0 {
+                let sidecar = (try? Data(contentsOf: sidecarURL(for: segID)))
+                    .flatMap { try? JSONDecoder().decode(PartialSegmentSidecar.self, from: $0) }
                 let m4aName = "\(segID).m4a"
                 let dest = directory.appending(path: m4aName)
                 try? fm.removeItem(at: dest)
                 try fm.moveItem(at: url, to: dest)
+                try? fm.removeItem(at: sidecarURL(for: segID))
                 let (sha, bytes) = try watchSHA256File(dest)
+                let startMs = sidecar?.startMs ?? 0
+                let durMs = max(1, durationAndFrames.durationMs)
+                let endMs = startMs + durMs
+                let segBookmarks = (sidecar?.bookmarksMs ?? []).filter { $0 >= (startMs - 15_000) && $0 <= (endMs + 15_000) }
                 let rec = WatchSegmentRecord(
                     id: segID,
-                    sessionId: segID,
-                    index: 0,
-                    startMs: 0,
-                    endMs: max(1, durationAndFrames.durationMs),
-                    durationMs: max(1, durationAndFrames.durationMs),
+                    sessionId: sidecar?.sessionId ?? segID,
+                    index: sidecar?.index ?? 0,
+                    startMs: startMs,
+                    endMs: endMs,
+                    durationMs: durMs,
                     sampleCount: durationAndFrames.frames,
                     byteCount: bytes,
                     sha256: sha,
                     relativePath: m4aName,
-                    bookmarksMs: [],
+                    bookmarksMs: segBookmarks,
                     state: .interrupted,
                     transferFinished: false,
                     phoneReceiptConfirmed: false,
-                    createdAtMs: nowMs,
+                    createdAtMs: sidecar?.startedAtMs ?? nowMs,
                     lastError: "上次异常中断后已自动封盘恢复"
                 )
                 segments.removeAll { $0.id == segID }
                 segments.append(rec)
                 modified = true
             } else {
+                let sidecar = (try? Data(contentsOf: sidecarURL(for: segID)))
+                    .flatMap { try? JSONDecoder().decode(PartialSegmentSidecar.self, from: $0) }
                 let byteCount = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
                 if !segments.contains(where: { $0.id == segID }) {
                     segments.append(WatchSegmentRecord(
                         id: segID,
-                        sessionId: segID,
-                        index: 0,
-                        startMs: 0,
-                        endMs: 0,
+                        sessionId: sidecar?.sessionId ?? segID,
+                        index: sidecar?.index ?? 0,
+                        startMs: sidecar?.startMs ?? 0,
+                        endMs: sidecar?.startMs ?? 0,
                         durationMs: 0,
                         sampleCount: 0,
                         byteCount: byteCount,
                         sha256: "",
                         relativePath: name,
-                        bookmarksMs: [],
+                        bookmarksMs: sidecar?.bookmarksMs ?? [],
                         state: .corrupted,
                         transferFinished: false,
                         phoneReceiptConfirmed: false,
-                        createdAtMs: nowMs,
+                        createdAtMs: sidecar?.startedAtMs ?? nowMs,
                         lastError: "异常中断留下的无法解码碎片"
                     ))
                     modified = true
                 }
+            }
+        }
+        // Clean any orphan `.partial.meta.json` whose `.partial.m4a` no longer exists.
+        for url in files where url.lastPathComponent.hasSuffix(".partial.meta.json") {
+            let segID = String(url.lastPathComponent.dropLast(".partial.meta.json".count))
+            if !fm.fileExists(atPath: partialURL(for: segID).path) {
+                try? fm.removeItem(at: url)
             }
         }
         if modified {
