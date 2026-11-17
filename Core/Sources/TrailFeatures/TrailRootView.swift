@@ -22,18 +22,63 @@ public struct TrailRootView: View {
         applicationStore.send(.openSiriStudy(id))
     }
 
+    @available(iOS 27.3, macOS 27.3, *)
     public static func askAboutSiriSelection(_ target: SiriStudyTarget, question: String?) async throws -> SiriStudy.Answer? {
-        guard let capture = applicationStore.capture, !capture.isRecognizing,
-              target.id == selectionID(photo: capture.requestId, text: capture.text, context: capture.context),
-              let original = capture.text.nonBlank else { return nil }
-        return try await SiriStudy.ask(original: original, context: capture.context.nonBlank,
-                                      question: question?.nonBlank ?? capture.question.nonBlank)
+        if target.id.hasPrefix("selection:") {
+            guard let capture = applicationStore.capture, !capture.isRecognizing,
+                  target.id == selectionID(photo: capture.requestId, text: capture.text, context: capture.context),
+                  let original = capture.text.nonBlank else { return nil }
+            return try await SiriStudy.ask(original: original, context: capture.context.nonBlank,
+                                          question: question?.nonBlank ?? capture.question.nonBlank)
+        }
+        guard let item = applicationStore.studies.first(where: { $0.id == target.id && !$0.isDiscarded }) else {
+            return nil
+        }
+        if let q = question?.nonBlank,
+           let snapshot = item.snapshot,
+           let lastAssistant = snapshot.messages
+               .filter({ $0.role == "assistant" && $0.generationStatus == "completed" })
+               .max(by: { $0.messageIndex < $1.messageIndex }) {
+            return try await SiriStudy.followUp(event: item.id, message: lastAssistant.id, question: q)
+        }
+        guard let original = item.latestInput.selectedText.nonBlank else { return nil }
+        return try await SiriStudy.ask(
+            original: original,
+            context: item.latestInput.contextText?.nonBlank,
+            question: question?.nonBlank ?? item.question?.nonBlank
+        )
     }
 
+    @available(iOS 27.3, macOS 27.3, *)
     static func siriTargets(_ ids: [String]) -> [SiriStudyTarget] {
-        let captureID = applicationStore.capture.flatMap { selectionID(photo: $0.requestId, text: $0.text, context: $0.context) }
-        let records = Set(applicationStore.studies.filter { !$0.isDiscarded }.map(\.id))
-        return ids.filter { $0 == captureID || records.contains($0) }.map(SiriStudyTarget.init(id:))
+        let captureTarget: (String, SiriStudyTarget)? = applicationStore.capture.flatMap { capture in
+            guard let cid = selectionID(photo: capture.requestId, text: capture.text, context: capture.context) else {
+                return nil
+            }
+            return (cid, SiriStudyTarget(
+                id: cid,
+                selectedText: capture.text,
+                contextText: capture.context.nonBlank,
+                question: capture.question.nonBlank,
+                sourceKind: "selection"
+            ))
+        }
+        let studiesByID = Dictionary(
+            uniqueKeysWithValues: applicationStore.studies.filter { !$0.isDiscarded }.map { ($0.id, $0) }
+        )
+        return ids.compactMap { id in
+            if let captureTarget, captureTarget.0 == id {
+                return captureTarget.1
+            }
+            guard let item = studiesByID[id] else { return nil }
+            return SiriStudyTarget(
+                id: item.id,
+                selectedText: item.latestInput.selectedText,
+                contextText: item.latestInput.contextText?.nonBlank,
+                question: item.question?.nonBlank,
+                sourceKind: "record"
+            )
+        }
     }
 
     private static func selectionID(photo: UUID?, text: String, context: String) -> String? {
@@ -82,8 +127,12 @@ public struct TrailRootView: View {
             }
             .navigationDestination(for: String.self) { id in
                 if let item = store.studies.first(where: { $0.id == id }) {
-                    StudyDetailView(item: item, isPaired: store.mac != nil, store: store)
-                        .appEntityIdentifier(EntityIdentifier(for: SiriStudyTarget.self, identifier: item.id))
+                    if #available(iOS 27.3, macOS 27.3, *) {
+                        StudyDetailView(item: item, isPaired: store.mac != nil, store: store)
+                            .appEntityIdentifier(EntityIdentifier(for: SiriStudyTarget.self, identifier: item.id))
+                    } else {
+                        StudyDetailView(item: item, isPaired: store.mac != nil, store: store)
+                    }
                 }
             }
             .refreshable {
@@ -110,7 +159,8 @@ public struct TrailRootView: View {
 
     @ViewBuilder
     private func captureWithSiriContext(_ capture: StoreOf<CaptureFeature>) -> some View {
-        if let id = Self.selectionID(photo: capture.requestId, text: capture.text, context: capture.context) {
+        if #available(iOS 27.3, macOS 27.3, *),
+           let id = Self.selectionID(photo: capture.requestId, text: capture.text, context: capture.context) {
             CaptureView(store: capture)
                 .appEntityIdentifier(EntityIdentifier(for: SiriStudyTarget.self, identifier: id))
         } else {

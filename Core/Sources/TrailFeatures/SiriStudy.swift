@@ -73,14 +73,34 @@ public enum SiriStudy {
     }
 }
 
+@available(iOS 27.3, macOS 27.3, *)
 public struct SiriStudyTarget: AppEntity {
     public static let typeDisplayRepresentation: TypeDisplayRepresentation = "LingoTrail English"
     public static let defaultQuery = Query()
 
     public let id: String
 
+    @Property(title: "Selected English", description: "The exact English phrase or sentence selected or shown on screen in LingoTrail.")
+    public var selectedText: String
+
+    @Property(title: "Surrounding Context", description: "Adjacent sentences or paragraph context around the selected English text.")
+    public var contextText: String?
+
+    @Property(title: "Question", description: "The user's saved or typed English learning question for this target, if any.")
+    public var question: String?
+
+    @Property(title: "Source Kind", description: "Whether this target is an active photo selection or an existing study record.")
+    public var sourceKind: String
+
     public var displayRepresentation: DisplayRepresentation {
-        id.hasPrefix("selection:") ? "Selected English" : "English study record"
+        let text = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = text.isEmpty
+            ? (id.hasPrefix("selection:") ? "Selected English" : "English study record")
+            : String(text.prefix(120))
+        let subtitle: LocalizedStringResource = id.hasPrefix("selection:")
+            ? "Selected English in LingoTrail"
+            : "Saved English study record"
+        return DisplayRepresentation(title: "\(title)", subtitle: subtitle)
     }
 
     public struct Query: EntityQuery {
@@ -91,5 +111,17 @@ public struct SiriStudyTarget: AppEntity {
         }
     }
 
-    init(id: String) { self.id = id }
+    public init(
+        id: String,
+        selectedText: String,
+        contextText: String? = nil,
+        question: String? = nil,
+        sourceKind: String = "record"
+    ) {
+        self.id = id
+        self.selectedText = selectedText
+        self.contextText = contextText
+        self.question = question
+        self.sourceKind = sourceKind
+    }
 }
