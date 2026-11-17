@@ -33,6 +33,7 @@ public enum SiriStudy {
 
     private static func waitForAnswer(event: String, command: String) async -> Answer {
         let waiting = Answer(eventID: event, messageID: nil, text: nil, saved: false, failed: false)
+        let progress = AnswerProgress(waiting)
         return await withTaskGroup(of: Answer.self) { group in
             group.addTask {
                 do {
@@ -40,24 +41,35 @@ public enum SiriStudy {
                     if try await client.connection() == nil { _ = try await client.connect() }
                     try await client.flush(true)
                     while !Task.isCancelled {
-                        if let message = try await LiveStudyClient.siriAnswer(event: event, command: command), !message.isRunning {
-                            return Answer(eventID: event, messageID: message.id,
+                        if let message = try await LiveStudyClient.siriAnswer(event: event, command: command) {
+                            let answer = Answer(eventID: event, messageID: message.id,
                                 text: message.generationStatus == "completed" ? message.contentMarkdown : nil,
-                                saved: true, failed: message.generationStatus != "completed")
+                                saved: true, failed: !message.isRunning && message.generationStatus != "completed")
+                            await progress.update(answer)
+                            if !message.isRunning { return answer }
                         }
                         try await Task.sleep(for: .milliseconds(500))
                     }
                 } catch {}
-                return waiting
+                return await progress.latest
             }
             group.addTask {
                 try? await Task.sleep(for: .seconds(20))
-                return waiting
+                return await progress.latest
             }
             let result = await group.next() ?? waiting
             group.cancelAll()
             return result
         }
+    }
+
+    // Keep the Mac's receipt even when generation takes longer than Siri's wait.
+    private actor AnswerProgress {
+        private(set) var latest: Answer
+
+        init(_ answer: Answer) { latest = answer }
+
+        func update(_ answer: Answer) { latest = answer }
     }
 }
 

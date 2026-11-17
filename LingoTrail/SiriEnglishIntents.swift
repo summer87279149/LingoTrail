@@ -109,7 +109,8 @@ private enum SiriResult {
     static func response(_ answer: SiriStudy.Answer) -> Output {
         let summary = answer.text.map { String($0.prefix(360)) }
             ?? (answer.failed ? "Mac couldn't complete the answer. Open LingoTrail for details."
-                             : "I kept your question. Open LingoTrail to see its progress.")
+                             : answer.saved ? "LingoTrail saved your question on the Mac. The answer is still being prepared."
+                             : "LingoTrail kept your question on this iPhone. It hasn't confirmed delivery to the Mac yet.")
         let value = [
             "Record ID: " + answer.eventID,
             answer.messageID.map { "Answer ID: " + $0 },
