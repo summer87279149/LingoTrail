@@ -118,6 +118,7 @@ final class WatchConnectivityReceiver: NSObject, WCSessionDelegate, @unchecked S
         let segStart = Self.readInt64(meta["segment_start_ms"]) ?? 0
         let segEnd = Self.readInt64(meta["segment_end_ms"]) ?? 0
         let durationMs = Self.readInt64(meta["duration_ms"]) ?? max(1, segEnd - segStart)
+        let recordedAtMs = Self.readInt64(meta["recorded_at_ms"])
         let bookmarks: [Int64] = (meta["bookmarks_ms"] as? [NSNumber])?.map(\.int64Value)
             ?? (meta["bookmarks_ms"] as? [Int64])
             ?? []
@@ -141,6 +142,7 @@ final class WatchConnectivityReceiver: NSObject, WCSessionDelegate, @unchecked S
                 segmentStartMs: segStart,
                 segmentEndMs: segEnd,
                 durationMs: durationMs,
+                recordedAtMs: recordedAtMs,
                 bookmarksMs: bookmarks
             )
         }
@@ -184,6 +186,7 @@ final class WatchConnectivityReceiver: NSObject, WCSessionDelegate, @unchecked S
         let segStart = Self.readInt64(obj["segment_start_ms"]) ?? 0
         let segEnd = Self.readInt64(obj["segment_end_ms"]) ?? 0
         let durationMs = Self.readInt64(obj["duration_ms"]) ?? max(1, segEnd - segStart)
+        let recordedAtMs = Self.readInt64(obj["recorded_at_ms"])
         let bookmarks = (obj["bookmarks_ms"] as? [NSNumber])?.map(\.int64Value) ?? []
         let stagedURL = stagingDirectory.appending(path: "\(UUID().uuidString.lowercased()).m4a")
         do {
@@ -200,6 +203,7 @@ final class WatchConnectivityReceiver: NSObject, WCSessionDelegate, @unchecked S
                 segmentStartMs: segStart,
                 segmentEndMs: segEnd,
                 durationMs: durationMs,
+                recordedAtMs: recordedAtMs,
                 bookmarksMs: bookmarks
             )
         }

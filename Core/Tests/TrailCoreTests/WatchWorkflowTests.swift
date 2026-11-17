@@ -183,19 +183,19 @@ struct WatchWorkflowTests {
 
         await store.send(.selectRecording(doc.fileId)).finish()
         // Auto-selects the bookmarked unit (index 1) first!
-        #expect(store.withState { $0.bookmarkedUnits.map(\.unitId) } == ["v1-u1"])
-        #expect(store.withState(\.selectedStartIndex) == 1)
-        #expect(store.withState(\.selectedEndIndex) == 1)
-        #expect(store.withState(\.mode) == StudyMode.comprehension)
+        #expect(store.state.bookmarkedUnits.map(\.unitId) == ["v1-u1"])
+        #expect(store.state.selectedStartIndex == 1)
+        #expect(store.state.selectedEndIndex == 1)
+        #expect(store.state.mode == StudyMode.comprehension)
 
         // Merge next adjacent unit (index 2)
         await store.send(.mergeNext).finish()
-        #expect(store.withState(\.selectedStartIndex) == 1)
-        #expect(store.withState(\.selectedEndIndex) == 2)
-        #expect(store.withState(\.mergedSelectedText) == "We can tap into their experience right away. That will save us two weeks.")
+        #expect(store.state.selectedStartIndex == 1)
+        #expect(store.state.selectedEndIndex == 2)
+        #expect(store.state.mergedSelectedText == "We can tap into their experience right away. That will save us two weeks.")
         // Context automatically includes 1 unit before (u0) and 1 unit after (u3)
-        #expect(store.withState { $0.surroundingContextText?.contains("Hey, how is the new project going?") } == true)
-        #expect(store.withState { $0.surroundingContextText?.contains("Sounds like a solid plan.") } == true)
+        #expect(store.state.surroundingContextText?.contains("Hey, how is the new project going?") == true)
+        #expect(store.state.surroundingContextText?.contains("Sounds like a solid plan.") == true)
 
         // Switch mode to correction and submit
         await store.send(.selectMode(.correction)).finish()

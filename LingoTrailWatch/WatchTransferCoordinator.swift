@@ -43,6 +43,7 @@ final class WatchTransferCoordinator: NSObject, WCSessionDelegate {
                 "segment_start_ms": segment.startMs,
                 "segment_end_ms": segment.endMs,
                 "duration_ms": segment.durationMs,
+                "recorded_at_ms": segment.createdAtMs,
                 "sample_count": segment.sampleCount,
                 "bookmarks_ms": segment.bookmarksMs
             ]

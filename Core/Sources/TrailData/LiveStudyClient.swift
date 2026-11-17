@@ -19,6 +19,7 @@ package enum LiveStudyClient {
         segmentStartMs: Int64,
         segmentEndMs: Int64,
         durationMs: Int64,
+        recordedAtMs: Int64? = nil,
         bookmarksMs: [Int64]
     ) async {
         do {
@@ -31,6 +32,7 @@ package enum LiveStudyClient {
                 segmentStartMs: segmentStartMs,
                 segmentEndMs: segmentEndMs,
                 durationMs: durationMs,
+                recordedAtMs: recordedAtMs,
                 bookmarksMs: bookmarksMs
             )
             let recentAll = (try? await repo.recentAcknowledgedAudioIDs()) ?? [savedID]

@@ -146,6 +146,9 @@ final class MacAPI: Sendable {
         upload.setValue(audio.sessionId, forHTTPHeaderField: "X-Session-ID")
         upload.setValue(String(audio.segmentStartMs), forHTTPHeaderField: "X-Segment-Start-Ms")
         upload.setValue(String(audio.segmentEndMs), forHTTPHeaderField: "X-Segment-End-Ms")
+        if let recordedAtMs = audio.recordedAtMs, recordedAtMs >= 1_000_000_000_000 {
+            upload.setValue(String(recordedAtMs), forHTTPHeaderField: "X-Recorded-At-Ms")
+        }
         if !audio.bookmarksMs.isEmpty {
             upload.setValue(audio.bookmarksMs.map(String.init).joined(separator: ","), forHTTPHeaderField: "X-Audio-Bookmarks")
         }

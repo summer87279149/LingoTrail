@@ -425,6 +425,7 @@ actor StudyRepository {
         let segmentStartMs: Int64
         let segmentEndMs: Int64
         let durationMs: Int64
+        let recordedAtMs: Int64?
         let bookmarksMs: [Int64]
     }
 
@@ -435,6 +436,7 @@ actor StudyRepository {
         let sessionId: String
         let segmentStartMs: Int64
         let segmentEndMs: Int64
+        let recordedAtMs: Int64?
         let bookmarksMs: [Int64]
     }
 
@@ -467,6 +469,7 @@ actor StudyRepository {
         segmentStartMs: Int64,
         segmentEndMs: Int64,
         durationMs: Int64,
+        recordedAtMs: Int64? = nil,
         bookmarksMs: [Int64]
     ) throws -> String {
         guard let fileUUID = UUID(uuidString: rawFileID) else {
@@ -512,6 +515,7 @@ actor StudyRepository {
             segmentStartMs: segStart,
             segmentEndMs: segEnd,
             durationMs: max(1, durationMs),
+            recordedAtMs: recordedAtMs,
             bookmarksMs: bookmarksMs
         )
         let metaJSON = String(decoding: try APIJSON.encode(meta), as: UTF8.self)
@@ -587,6 +591,7 @@ actor StudyRepository {
                 sessionId: meta?.sessionId ?? id,
                 segmentStartMs: meta?.segmentStartMs ?? 0,
                 segmentEndMs: meta?.segmentEndMs ?? 60_000,
+                recordedAtMs: meta?.recordedAtMs,
                 bookmarksMs: meta?.bookmarksMs ?? []
             )
         }
