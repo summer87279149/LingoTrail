@@ -6,14 +6,20 @@ import TrailDomain
 actor StudyRepository {
     private let db: SQLiteStore
     private let photoDirectory: URL
+    private let audioDirectory: URL
     let namespace: String
 
     init(directory: URL) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         photoDirectory = directory.appending(path: "Photos", directoryHint: .isDirectory)
+        audioDirectory = directory.appending(path: "Audio", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: photoDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: audioDirectory, withIntermediateDirectories: true)
         let store = try SQLiteStore(directory.appending(path: "pending.sqlite"))
         try store.executeScript(Self.schema)
+        try? store.executeScript("ALTER TABLE local_studies ADD COLUMN source TEXT")
+        try? store.executeScript("ALTER TABLE local_studies ADD COLUMN mode TEXT")
+        try? store.executeScript("ALTER TABLE intake_files ADD COLUMN metadata_json TEXT")
         if let stored = try store.read("SELECT value FROM settings WHERE key = 'namespace'", map: { $0.text(0) }).first ?? nil {
             namespace = stored
         } else {
@@ -23,6 +29,7 @@ actor StudyRepository {
         }
         db = store
         try Self.cleanOrphanPhotos(store, directory: photoDirectory)
+        try Self.cleanOrphanAudio(store, directory: audioDirectory)
     }
 
     func studies() throws -> [LocalStudy] {
@@ -35,15 +42,23 @@ actor StudyRepository {
             """, map: Self.readCommand)
         let eventCommands = Dictionary(grouping: commands, by: \.eventId)
         return try db.read("""
-            SELECT id, input_json, question, created_at_ms, revision, snapshot_json
+            SELECT id, input_json, question, created_at_ms, revision, snapshot_json, source, mode
               FROM local_studies ORDER BY created_at_ms DESC, id ASC
             """) { row in
             let id = try row.required(row.text(0))
             let input = try APIJSON.decode(StudyInput.self, from: row.required(row.data(1)))
             let snapshot = try row.data(5).map { try APIJSON.decode(EventSnapshot.self, from: $0) }
-            var study = LocalStudy(id: id, input: input, question: row.text(2),
-                                   createdAtMs: try row.required(row.integer(3)),
-                                   revision: row.integer(4).map(Int.init), snapshot: snapshot)
+            let storedMode = row.text(7).flatMap(StudyMode.init(rawValue:))
+            var study = LocalStudy(
+                id: id,
+                input: input,
+                question: row.text(2),
+                createdAtMs: try row.required(row.integer(3)),
+                revision: row.integer(4).map(Int.init),
+                snapshot: snapshot,
+                source: row.text(6),
+                mode: storedMode
+            )
             study.commands = eventCommands[id, default: []]
             return study
         }
@@ -74,7 +89,7 @@ actor StudyRepository {
                     INSERT INTO intake_files(file_id, owner_namespace, kind, sha256, byte_count, relative_path, state, created_at_ms)
                     VALUES (?, ?, 'photo', ?, ?, ?, 'receiving', ?)
                     """, [.text(photoID), .text(namespace), .text(digest), .integer(Int64(jpeg.count)), .text(name), .integer(now)])
-                try db.execute("INSERT INTO local_studies (id, input_json, question, created_at_ms) VALUES (?, ?, ?, ?)",
+                try db.execute("INSERT INTO local_studies (id, input_json, question, created_at_ms, source, mode) VALUES (?, ?, ?, ?, 'photo', 'comprehension')",
                                [.text(id), .blob(try APIJSON.encode(input)), SQLValue(draft.question), .integer(now)])
                 try insert(draft, eventID: id, initialRevision: nil)
             }
@@ -95,7 +110,7 @@ actor StudyRepository {
         let draft = CommandDraft(type: .createEvent, input: input, question: question, occurredAtMs: now)
         try draft.validate()
         return try db.transaction {
-            try db.execute("INSERT INTO local_studies (id, input_json, question, created_at_ms) VALUES (?, ?, ?, ?)",
+            try db.execute("INSERT INTO local_studies (id, input_json, question, created_at_ms, source, mode) VALUES (?, ?, ?, ?, 'siri', 'comprehension')",
                 [.text(event), .blob(try APIJSON.encode(input)), SQLValue(question), .integer(now)])
             return (event, try insert(draft, eventID: event, initialRevision: nil))
         }
@@ -381,7 +396,7 @@ actor StudyRepository {
     }
 
     private static func cleanOrphanPhotos(_ db: SQLiteStore, directory: URL) throws {
-        let referenced = Set(try db.read("SELECT relative_path FROM intake_files WHERE relative_path IS NOT NULL") {
+        let referenced = Set(try db.read("SELECT relative_path FROM intake_files WHERE kind = 'photo' AND relative_path IS NOT NULL") {
             $0.text(0)
         }.compactMap { $0 })
         // Only this app writes to Photos. Remove copies left before the create transaction committed.
@@ -389,6 +404,299 @@ actor StudyRepository {
             where file.pathExtension == "jpg" && UUID(uuidString: file.deletingPathExtension().lastPathComponent) != nil
                 && !referenced.contains(file.lastPathComponent) {
             try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    private static func cleanOrphanAudio(_ db: SQLiteStore, directory: URL) throws {
+        let referenced = Set(try db.read("SELECT relative_path FROM intake_files WHERE kind = 'audio' AND relative_path IS NOT NULL") {
+            $0.text(0)
+        }.compactMap { $0 })
+        for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            where file.pathExtension == "m4a" && UUID(uuidString: file.deletingPathExtension().lastPathComponent) != nil
+                && !referenced.contains(file.lastPathComponent) {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    // MARK: - Watch Audio Reception, Upload & Selection Delivery
+
+    private struct StoredAudioMetadata: Codable, Sendable {
+        let sessionId: String
+        let segmentStartMs: Int64
+        let segmentEndMs: Int64
+        let durationMs: Int64
+        let bookmarksMs: [Int64]
+    }
+
+    struct AudioUpload: Sendable {
+        let id: String
+        let data: Data
+        let digest: String
+        let sessionId: String
+        let segmentStartMs: Int64
+        let segmentEndMs: Int64
+        let bookmarksMs: [Int64]
+    }
+
+    struct PendingWatchSelection: Sendable {
+        let candidateId: String
+        let fileId: String
+        let transcriptVersion: Int
+        let firstUnitId: String
+        let lastUnitId: String
+        let mode: String
+        let question: String?
+    }
+
+    struct LocalAudioRecord: Sendable {
+        let fileId: String
+        let sessionId: String?
+        let byteCount: Int
+        let createdAtMs: Int64
+        let segmentStartMs: Int64
+        let segmentEndMs: Int64
+        let bookmarksMs: [Int64]
+        let pendingUpload: Bool
+    }
+
+    func receiveWatchAudio(
+        from stagingURL: URL,
+        fileId rawFileID: String,
+        expectedSha256 rawSHA: String,
+        sessionId rawSessionID: String?,
+        segmentStartMs: Int64,
+        segmentEndMs: Int64,
+        durationMs: Int64,
+        bookmarksMs: [Int64]
+    ) throws -> String {
+        guard let fileUUID = UUID(uuidString: rawFileID) else {
+            throw TrailError.message("手表录音编号无效。")
+        }
+        let fileID = fileUUID.uuidString.lowercased()
+        let expectedSHA = rawSHA.lowercased()
+        guard expectedSHA.count == 64 else {
+            throw TrailError.message("手表录音缺少有效 SHA-256 摘要。")
+        }
+
+        if let existingSHA = try db.read("SELECT sha256 FROM intake_files WHERE file_id = ? AND kind = 'audio'", [.text(fileID)], map: { $0.text(0) }).first ?? nil {
+            try? FileManager.default.removeItem(at: stagingURL)
+            guard existingSHA.lowercased() == expectedSHA else {
+                throw TrailError.message("同一手表录音编号出现不同内容，手机已拒绝覆盖。")
+            }
+            return fileID
+        }
+
+        let data = try Data(contentsOf: stagingURL)
+        defer { try? FileManager.default.removeItem(at: stagingURL) }
+        guard !data.isEmpty, data.count <= 16 * 1024 * 1024 else {
+            throw TrailError.message("单段手表录音超过 16 MB 上限或为空。")
+        }
+        let actualSHA = sha256(data)
+        guard actualSHA == expectedSHA else {
+            throw TrailError.message("手表录音摘要校验未通过，将由手表重试发送。")
+        }
+
+        let total = try db.read("SELECT COALESCE(SUM(byte_count), 0) FROM intake_files WHERE relative_path IS NOT NULL",
+                                map: { $0.integer(0) ?? 0 }).first ?? 0
+        let capacity = try audioDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        guard total + Int64(data.count) <= 2 * 1024 * 1024 * 1024,
+              (capacity.volumeAvailableCapacityForImportantUsage ?? .max) - Int64(data.count) >= 1024 * 1024 * 1024 else {
+            throw TrailError.message("手机暂存空间不足，请腾出空间后再同步手表录音。")
+        }
+
+        let sessionID = rawSessionID.flatMap(UUID.init(uuidString:))?.uuidString.lowercased() ?? fileID
+        let segStart = max(0, segmentStartMs)
+        let segEnd = max(segStart + 1, segmentEndMs > segStart ? segmentEndMs : (segStart + max(1, durationMs)))
+        let meta = StoredAudioMetadata(
+            sessionId: sessionID,
+            segmentStartMs: segStart,
+            segmentEndMs: segEnd,
+            durationMs: max(1, durationMs),
+            bookmarksMs: bookmarksMs
+        )
+        let metaJSON = String(decoding: try APIJSON.encode(meta), as: UTF8.self)
+        let fileName = fileID + ".m4a"
+        let finalURL = audioDirectory.appending(path: fileName)
+        let now = nowInMilliseconds()
+
+        try data.write(to: finalURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        do {
+            guard sha256(try Data(contentsOf: finalURL)) == expectedSHA else {
+                throw TrailError.message("手机落盘录音校验失败。")
+            }
+            try db.transaction {
+                try db.execute("""
+                    INSERT INTO intake_files(file_id, owner_namespace, kind, sha256, byte_count, relative_path, state, created_at_ms, metadata_json)
+                    VALUES (?, ?, 'audio', ?, ?, ?, 'receiving', ?, ?)
+                    """, [
+                        .text(fileID), .text(namespace), .text(expectedSHA),
+                        .integer(Int64(data.count)), .text(fileName), .integer(now), .text(metaJSON)
+                    ])
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: finalURL)
+            throw error
+        }
+        return fileID
+    }
+
+    func watchReceiptStatus(for candidateIDs: [String]) throws -> (acknowledged: [String], missing: [String]) {
+        let normalized = candidateIDs.compactMap { UUID(uuidString: $0)?.uuidString.lowercased() }
+        guard !normalized.isEmpty else { return ([], []) }
+        let existing = Set(try db.read("SELECT file_id FROM intake_files WHERE kind = 'audio'", map: { $0.text(0)?.lowercased() }).compactMap { $0 })
+        let acked = normalized.filter { existing.contains($0) }
+        let missing = normalized.filter { !existing.contains($0) }
+        return (acked, missing)
+    }
+
+    func recentAcknowledgedAudioIDs(limit: Int = 200) throws -> [String] {
+        try db.read("""
+            SELECT file_id FROM intake_files WHERE kind = 'audio' ORDER BY created_at_ms DESC LIMIT ?
+            """, [.integer(Int64(limit))], map: { $0.text(0) }).compactMap { $0 }
+    }
+
+    func hasPendingWatchWork() throws -> Bool {
+        let hasAudio = try db.read("""
+            SELECT 1 FROM intake_files WHERE kind = 'audio' AND state != 'received' AND relative_path IS NOT NULL LIMIT 1
+            """) { _ in true }.first == true
+        if hasAudio { return true }
+        return try db.read("""
+            SELECT 1 FROM watch_selections WHERE state = 'pending' LIMIT 1
+            """) { _ in true }.first == true
+    }
+
+    func pendingAudioUploads() throws -> [AudioUpload] {
+        try db.read("""
+            SELECT file_id, relative_path, sha256, metadata_json
+            FROM intake_files
+            WHERE kind = 'audio' AND state != 'received' AND relative_path IS NOT NULL
+            ORDER BY created_at_ms ASC
+            """) { row in
+            let id = try row.required(row.text(0))
+            let rel = try row.required(row.text(1))
+            let expectedDigest = try row.required(row.text(2))
+            let data = try Data(contentsOf: audioDirectory.appending(path: rel))
+            guard sha256(data) == expectedDigest else {
+                throw TrailError.message("手机暂存录音摘要校验失败，已保留原文件。")
+            }
+            let meta = row.text(3).flatMap { try? APIJSON.decode(StoredAudioMetadata.self, from: Data($0.utf8)) }
+            return AudioUpload(
+                id: id,
+                data: data,
+                digest: expectedDigest,
+                sessionId: meta?.sessionId ?? id,
+                segmentStartMs: meta?.segmentStartMs ?? 0,
+                segmentEndMs: meta?.segmentEndMs ?? 60_000,
+                bookmarksMs: meta?.bookmarksMs ?? []
+            )
+        }
+    }
+
+    func audioReceivedByMac(_ id: String) throws {
+        let rel = try db.read("SELECT relative_path FROM intake_files WHERE file_id = ? AND kind = 'audio'",
+                              [.text(id)], map: { $0.text(0) }).first ?? nil
+        if let rel {
+            let fileURL = audioDirectory.appending(path: rel)
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                try FileManager.default.removeItem(at: fileURL)
+            }
+        }
+        try db.execute("""
+            UPDATE intake_files SET state = 'received', relative_path = NULL, processed_at_ms = ?
+            WHERE file_id = ? AND kind = 'audio'
+            """, [.integer(nowInMilliseconds()), .text(id)])
+    }
+
+    func localAudioRecords() throws -> [LocalAudioRecord] {
+        try db.read("""
+            SELECT file_id, byte_count, created_at_ms, relative_path, state, metadata_json
+            FROM intake_files WHERE kind = 'audio' ORDER BY created_at_ms DESC LIMIT 100
+            """) { row in
+            let id = try row.required(row.text(0))
+            let bytes = Int(row.integer(1) ?? 0)
+            let created = row.integer(2) ?? 0
+            let rel = row.text(3)
+            let state = row.text(4) ?? "receiving"
+            let meta = row.text(5).flatMap { try? APIJSON.decode(StoredAudioMetadata.self, from: Data($0.utf8)) }
+            return LocalAudioRecord(
+                fileId: id,
+                sessionId: meta?.sessionId,
+                byteCount: bytes,
+                createdAtMs: created,
+                segmentStartMs: meta?.segmentStartMs ?? 0,
+                segmentEndMs: meta?.segmentEndMs ?? 0,
+                bookmarksMs: meta?.bookmarksMs ?? [],
+                pendingUpload: rel != nil && state != "received"
+            )
+        }
+    }
+
+    func enqueueWatchSelection(_ draft: WatchSelectionDraft) throws -> String {
+        guard let selected = draft.selectedText.nonBlank else {
+            throw TrailError.message("请先选择至少一句转写对话。")
+        }
+        let question = draft.question?.nonBlank
+        if let existingID = try db.read("""
+            SELECT candidate_id FROM watch_selections
+            WHERE file_id = ? AND transcript_version = ? AND first_unit_id = ?
+              AND last_unit_id = ? AND mode = ? AND COALESCE(question, '') = ?
+            LIMIT 1
+            """, [
+                .text(draft.fileId), .integer(Int64(draft.transcriptVersion)),
+                .text(draft.firstUnitId), .text(draft.lastUnitId),
+                .text(draft.mode.rawValue), .text(question ?? "")
+            ], map: { $0.text(0) }).first ?? nil {
+            return existingID
+        }
+
+        let candidateID = newID()
+        let now = nowInMilliseconds()
+        let input = StudyInput(selectedText: selected, contextText: draft.contextText?.nonBlank)
+        try input.validate()
+        try db.transaction {
+            try db.execute("""
+                INSERT INTO local_studies (id, input_json, question, created_at_ms, source, mode)
+                VALUES (?, ?, ?, ?, 'watch', ?)
+                """, [
+                    .text(candidateID), .blob(try APIJSON.encode(input)),
+                    SQLValue(question), .integer(now), .text(draft.mode.rawValue)
+                ])
+            try db.execute("""
+                INSERT INTO watch_selections (
+                    candidate_id, file_id, transcript_version, first_unit_id, last_unit_id, mode, question, state, created_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                """, [
+                    .text(candidateID), .text(draft.fileId), .integer(Int64(draft.transcriptVersion)),
+                    .text(draft.firstUnitId), .text(draft.lastUnitId), .text(draft.mode.rawValue),
+                    SQLValue(question), .integer(now)
+                ])
+        }
+        return candidateID
+    }
+
+    func pendingWatchSelections() throws -> [PendingWatchSelection] {
+        try db.read("""
+            SELECT candidate_id, file_id, transcript_version, first_unit_id, last_unit_id, mode, question
+            FROM watch_selections WHERE state = 'pending' ORDER BY created_at_ms ASC
+            """) { row in
+            PendingWatchSelection(
+                candidateId: try row.required(row.text(0)),
+                fileId: try row.required(row.text(1)),
+                transcriptVersion: Int(try row.required(row.integer(2))),
+                firstUnitId: try row.required(row.text(3)),
+                lastUnitId: try row.required(row.text(4)),
+                mode: try row.required(row.text(5)),
+                question: row.text(6)
+            )
+        }
+    }
+
+    func acknowledgeWatchSelection(_ candidateID: String, revision: Int) throws {
+        try db.transaction {
+            try db.execute("UPDATE local_studies SET revision = ? WHERE id = ?",
+                           [.integer(Int64(revision)), .text(candidateID)])
+            try db.execute("UPDATE watch_selections SET state = 'acknowledged' WHERE candidate_id = ?",
+                           [.text(candidateID)])
         }
     }
 
@@ -429,6 +737,17 @@ actor StudyRepository {
             last_error TEXT, error_code TEXT, created_at_ms INTEGER NOT NULL,
             resulting_revision INTEGER, acknowledged_at_ms INTEGER,
             UNIQUE(event_id, local_sequence)
+        );
+        CREATE TABLE IF NOT EXISTS watch_selections (
+            candidate_id TEXT PRIMARY KEY REFERENCES local_studies(id),
+            file_id TEXT NOT NULL,
+            transcript_version INTEGER NOT NULL,
+            first_unit_id TEXT NOT NULL,
+            last_unit_id TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            question TEXT,
+            state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'acknowledged')),
+            created_at_ms INTEGER NOT NULL
         );
         """
 }

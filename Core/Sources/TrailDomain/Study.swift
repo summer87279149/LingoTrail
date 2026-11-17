@@ -29,6 +29,172 @@ package enum LearningReason: String, Codable, CaseIterable, Identifiable, Sendab
     }
 }
 
+package enum StudyMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case comprehension, expression, correction
+    package var id: Self { self }
+
+    package var title: String {
+        switch self {
+        case .comprehension: "理解"
+        case .expression: "中文求英文"
+        case .correction: "英文纠错"
+        }
+    }
+
+    package var subtitle: String {
+        switch self {
+        case .comprehension: "听到了英文想弄懂意思与场景"
+        case .expression: "说了中文，想知道母语者怎么说"
+        case .correction: "说了英文，想检查并润色得更地道"
+        }
+    }
+}
+
+package struct WatchRecordingItem: Codable, Identifiable, Equatable, Sendable {
+    package init(
+        fileId: String,
+        sessionId: String?,
+        byteCount: Int,
+        createdAtMs: Int64,
+        segmentStartMs: Int64,
+        segmentEndMs: Int64,
+        bookmarksMs: [Int64],
+        localPendingUpload: Bool,
+        macState: String?,
+        transcriptionState: String?,
+        latestTranscriptVersion: Int?,
+        error: String?
+    ) {
+        self.fileId = fileId
+        self.sessionId = sessionId
+        self.byteCount = byteCount
+        self.createdAtMs = createdAtMs
+        self.segmentStartMs = segmentStartMs
+        self.segmentEndMs = segmentEndMs
+        self.bookmarksMs = bookmarksMs
+        self.localPendingUpload = localPendingUpload
+        self.macState = macState
+        self.transcriptionState = transcriptionState
+        self.latestTranscriptVersion = latestTranscriptVersion
+        self.error = error
+    }
+
+    package let fileId: String
+    package let sessionId: String?
+    package let byteCount: Int
+    package let createdAtMs: Int64
+    package let segmentStartMs: Int64
+    package let segmentEndMs: Int64
+    package let bookmarksMs: [Int64]
+    package let localPendingUpload: Bool
+    package let macState: String?
+    package let transcriptionState: String?
+    package let latestTranscriptVersion: Int?
+    package let error: String?
+    package var id: String { fileId }
+
+    package var canOpenTranscript: Bool {
+        latestTranscriptVersion != nil || transcriptionState == "completed"
+    }
+}
+
+package struct WatchTranscriptUnit: Codable, Identifiable, Equatable, Sendable {
+    package init(
+        unitId: String,
+        index: Int,
+        startMs: Int64,
+        endMs: Int64,
+        text: String,
+        speakerLabel: String?,
+        engineScore: Double?,
+        nearBookmark: Bool
+    ) {
+        self.unitId = unitId
+        self.index = index
+        self.startMs = startMs
+        self.endMs = endMs
+        self.text = text
+        self.speakerLabel = speakerLabel
+        self.engineScore = engineScore
+        self.nearBookmark = nearBookmark
+    }
+
+    package let unitId: String
+    package let index: Int
+    package let startMs: Int64
+    package let endMs: Int64
+    package let text: String
+    package let speakerLabel: String?
+    package let engineScore: Double?
+    package let nearBookmark: Bool
+    package var id: String { unitId }
+}
+
+package struct WatchTranscriptDocument: Codable, Equatable, Sendable {
+    package init(
+        fileId: String,
+        transcriptVersion: Int,
+        recordingSessionId: String,
+        segmentStartMs: Int64,
+        segmentEndMs: Int64,
+        bookmarksMs: [Int64],
+        asrEngine: String,
+        asrVersion: String,
+        units: [WatchTranscriptUnit]
+    ) {
+        self.fileId = fileId
+        self.transcriptVersion = transcriptVersion
+        self.recordingSessionId = recordingSessionId
+        self.segmentStartMs = segmentStartMs
+        self.segmentEndMs = segmentEndMs
+        self.bookmarksMs = bookmarksMs
+        self.asrEngine = asrEngine
+        self.asrVersion = asrVersion
+        self.units = units
+    }
+
+    package let fileId: String
+    package let transcriptVersion: Int
+    package let recordingSessionId: String
+    package let segmentStartMs: Int64
+    package let segmentEndMs: Int64
+    package let bookmarksMs: [Int64]
+    package let asrEngine: String
+    package let asrVersion: String
+    package let units: [WatchTranscriptUnit]
+}
+
+package struct WatchSelectionDraft: Equatable, Sendable {
+    package init(
+        fileId: String,
+        transcriptVersion: Int,
+        firstUnitId: String,
+        lastUnitId: String,
+        mode: StudyMode,
+        selectedText: String,
+        contextText: String?,
+        question: String?
+    ) {
+        self.fileId = fileId
+        self.transcriptVersion = transcriptVersion
+        self.firstUnitId = firstUnitId
+        self.lastUnitId = lastUnitId
+        self.mode = mode
+        self.selectedText = selectedText
+        self.contextText = contextText
+        self.question = question
+    }
+
+    package let fileId: String
+    package let transcriptVersion: Int
+    package let firstUnitId: String
+    package let lastUnitId: String
+    package let mode: StudyMode
+    package let selectedText: String
+    package let contextText: String?
+    package let question: String?
+}
+
 package enum APIJSON {
     package static func encode<T: Encodable>(_ value: T) throws -> Data {
         let encoder = JSONEncoder()
@@ -253,6 +419,8 @@ package struct EventSnapshot: Codable, Sendable {
         package let status: String
         package let masteryRating: Int
         package let learningReason: LearningReason?
+        package let source: String?
+        package let mode: StudyMode?
     }
 
     package struct Input: Codable, Sendable {
@@ -290,13 +458,24 @@ package struct MessageCheckpoint: Decodable, Sendable {
 }
 
 package struct LocalStudy: Identifiable, Sendable {
-    package init(id: String, input: StudyInput, question: String?, createdAtMs: Int64, revision: Int?, snapshot: EventSnapshot?) {
+    package init(
+        id: String,
+        input: StudyInput,
+        question: String?,
+        createdAtMs: Int64,
+        revision: Int?,
+        snapshot: EventSnapshot?,
+        source: String? = nil,
+        mode: StudyMode? = nil
+    ) {
         self.id = id
         self.input = input
         self.question = question
         self.createdAtMs = createdAtMs
         self.revision = revision
         self.snapshot = snapshot
+        self.source = source
+        self.mode = mode
     }
 
     package let id: String
@@ -305,7 +484,20 @@ package struct LocalStudy: Identifiable, Sendable {
     package let createdAtMs: Int64
     package var revision: Int?
     package var snapshot: EventSnapshot?
+    package var source: String?
+    package var mode: StudyMode?
     package var commands: [QueuedCommand] = []
+
+    package var resolvedSource: String {
+        if let s = snapshot?.event.source ?? source {
+            return s
+        }
+        return input.contextPayload == nil ? "siri" : "photo"
+    }
+
+    package var resolvedMode: StudyMode {
+        snapshot?.event.mode ?? mode ?? .comprehension
+    }
 
     package var displayText: String {
         latestInput.selectedText.nonBlank ?? question?.nonBlank ?? "照片提问"

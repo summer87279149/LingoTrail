@@ -122,10 +122,27 @@ struct StudyDetailView: View {
         editOriginal = true
     }
 
+    private var sourceLabelText: String {
+        if item.resolvedSource == "watch" {
+            return "手表对话 · " + item.resolvedMode.title
+        }
+        if let photo = item.input.contextPayload {
+            return photo.sceneCategory == .other ? "照片原文" : photo.sceneCategory.title
+        }
+        return item.input.selectedText.isEmpty ? "仅提问" : "Siri 提问"
+    }
+
+    private var sourceIconName: String {
+        switch item.resolvedSource {
+        case "watch": "waveform"
+        case "siri": "sparkles"
+        default: "text.below.photo"
+        }
+    }
+
     private var sourceCard: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Label(item.input.contextPayload.map { $0.sceneCategory == .other ? "照片原文" : $0.sceneCategory.title } ?? (item.input.selectedText.isEmpty ? "仅提问" : "Siri 提问"),
-                  systemImage: "text.below.photo")
+            Label(sourceLabelText, systemImage: sourceIconName)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(TrailStyle.accent)
             Text(item.latestInput.selectedText.nonBlank ?? "等待 Mac 读图")
@@ -151,7 +168,7 @@ struct StudyDetailView: View {
                     Label("已保存在手机，连上 Mac 后自动发送", systemImage: "clock")
                         .font(.subheadline).foregroundStyle(.secondary)
                 } else if !item.commands.contains(where: { $0.state == "needs_attention" }) {
-                    ProgressView("正在发送照片…").font(.subheadline)
+                    ProgressView(item.resolvedSource == "watch" ? "正在发送到 Mac…" : "正在发送照片…").font(.subheadline)
                 }
             } else if item.commands.contains(where: { ["queued", "sending"].contains($0.state) }) {
                 Label("有修改等待发送", systemImage: "clock")

@@ -17,8 +17,14 @@ extension PhotoClient: DependencyKey {
 }
 
 extension DependencyValues {
-    var study: StudyClient { self[StudyClient.self] }
-    var photo: PhotoClient { self[PhotoClient.self] }
+    var study: StudyClient {
+        get { self[StudyClient.self] }
+        set { self[StudyClient.self] = newValue }
+    }
+    var photo: PhotoClient {
+        get { self[PhotoClient.self] }
+        set { self[PhotoClient.self] = newValue }
+    }
 }
 
 func shownError(_ error: any Error, fallback: String) -> String {

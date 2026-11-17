@@ -8,8 +8,11 @@ struct LibraryFeature {
     struct State {
         @Presents var capture: CaptureFeature.State?
         @Presents var connection: ConnectionFeature.State?
+        @Presents var watchRecordings: WatchRecordingsFeature.State?
         var mac: MacConnection?
         var studies: [LocalStudy] = []
+        var watchRecordingCount = 0
+        var hasPendingWatchSync = false
         var navigation: [String] = []
         var pendingNavigation: String?
         var showDiscarded = false
@@ -30,11 +33,15 @@ struct LibraryFeature {
         case automaticConnectionFinished(MacConnection?)
         case reload
         case loadedStudies([LocalStudy])
+        case reloadWatchSummary
+        case loadedWatchSummary(count: Int, hasPending: Bool)
         case failed(String)
         case openCapture
         case openConnection
+        case openWatchRecordings
         case capture(PresentationAction<CaptureFeature.Action>)
         case connection(PresentationAction<ConnectionFeature.Action>)
+        case watchRecordings(PresentationAction<WatchRecordingsFeature.Action>)
         case flush(force: Bool)
         case flushed
         case change(String, CommandDraft)
@@ -56,7 +63,7 @@ struct LibraryFeature {
         BindingReducer()
         Reduce { state, action in
             switch action {
-            case .binding, .capture(.dismiss), .connection(.dismiss):
+            case .binding, .capture(.dismiss), .connection(.dismiss), .watchRecordings(.dismiss):
                 return .none
             case .clearError:
                 state.error = nil
@@ -67,10 +74,19 @@ struct LibraryFeature {
                 return .merge(
                     .run { send in
                         await send(.reload)
+                        await send(.reloadWatchSummary)
                         await send(.connectAutomatically)
                     },
                     .run { [study] send in
                         for await _ in study.watchNetwork() {
+                            await send(.connectAutomatically)
+                            await send(.flush(force: true))
+                            await send(.reloadWatchSummary)
+                        }
+                    },
+                    .run { [study] send in
+                        for await _ in study.watchAudioEvents() {
+                            await send(.reloadWatchSummary)
                             await send(.connectAutomatically)
                             await send(.flush(force: true))
                         }
@@ -78,6 +94,7 @@ struct LibraryFeature {
                     .run { [clock] send in
                         for await _ in clock.timer(interval: .seconds(5)) {
                             await send(.connectAutomatically)
+                            await send(.reloadWatchSummary)
                         }
                     },
                     .run { [clock] send in
@@ -97,7 +114,7 @@ struct LibraryFeature {
                 state.isConnectingAutomatically = false
                 guard let mac else { return .none }
                 state.mac = mac
-                return .send(.flush(force: true))
+                return .merge(.send(.flush(force: true)), .send(.reloadWatchSummary))
             case .loadedConnection(let mac):
                 state.mac = mac
                 return .none
@@ -107,6 +124,17 @@ struct LibraryFeature {
                     catch { await send(.failed(shownError(error, fallback: "学习记录读取失败。"))) }
                 }
                 .cancellable(id: CancelID.reload, cancelInFlight: true)
+            case .reloadWatchSummary:
+                return .run { [study] send in
+                    if let recs = try? await study.watchRecordings() {
+                        let pending = recs.contains { $0.localPendingUpload }
+                        await send(.loadedWatchSummary(count: recs.count, hasPending: pending))
+                    }
+                }
+            case let .loadedWatchSummary(count, hasPending):
+                state.watchRecordingCount = count
+                state.hasPendingWatchSync = hasPending
+                return .none
             case .loadedStudies(let studies):
                 state.studies = studies
                 state.isLoading = false
@@ -125,6 +153,14 @@ struct LibraryFeature {
             case .openConnection:
                 state.connection = ConnectionFeature.State(current: state.mac)
                 return .none
+            case .openWatchRecordings:
+                state.watchRecordings = WatchRecordingsFeature.State()
+                return .none
+            case .watchRecordings(.presented(.delegate(.savedWatchStudy(let id)))):
+                state.watchRecordings = nil
+                state.showDiscarded = false
+                state.pendingNavigation = id
+                return .merge(.send(.reload), .send(.flush(force: true)), .send(.connectAutomatically))
             case .capture(.presented(.delegate(.saved(let id)))):
                 state.capture = nil
                 state.showDiscarded = false
@@ -141,13 +177,14 @@ struct LibraryFeature {
             case .connection(.presented(.delegate(.connected(let mac)))):
                 state.connection = nil
                 state.mac = mac
-                return .merge(.send(.reload), .send(.flush(force: true)))
-            case .capture, .connection:
+                return .merge(.send(.reload), .send(.flush(force: true)), .send(.reloadWatchSummary))
+            case .capture, .connection, .watchRecordings:
                 return .none
             case .flush(let force):
                 guard state.mac != nil, !state.isFlushing,
-                      force || state.studies.contains(where: {
-                          $0.commands.contains { ["queued", "sending"].contains($0.state) && $0.nextAttemptAtMs <= nowInMilliseconds() }
+                      force || state.hasPendingWatchSync || state.studies.contains(where: {
+                          ($0.resolvedSource == "watch" && $0.revision == nil)
+                              || $0.commands.contains { ["queued", "sending"].contains($0.state) && $0.nextAttemptAtMs <= nowInMilliseconds() }
                       }) else { return .none }
                 state.isFlushing = true
                 return .run { [study] send in
@@ -158,7 +195,7 @@ struct LibraryFeature {
                 }
             case .flushed:
                 state.isFlushing = false
-                return .send(.reload)
+                return .merge(.send(.reload), .send(.reloadWatchSummary))
             case let .change(id, draft):
                 guard let item = state.studies.first(where: { $0.id == id }) else { return .none }
                 let revision = [item.snapshot?.event.revision, item.revision].compactMap { $0 }.max()
@@ -217,6 +254,7 @@ struct LibraryFeature {
         }
         .ifLet(\.$capture, action: \.capture) { CaptureFeature() }
         .ifLet(\.$connection, action: \.connection) { ConnectionFeature() }
+        .ifLet(\.$watchRecordings, action: \.watchRecordings) { WatchRecordingsFeature() }
     }
 
     private func write(_ operation: @escaping @Sendable () async throws -> Void) -> Effect<Action> {

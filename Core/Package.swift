@@ -19,5 +19,9 @@ let package = Package(
             .product(name: "SwiftStreamingMarkdown", package: "SwiftStreamingMarkdown", condition: .when(platforms: [.iOS])),
             .product(name: "ComposableArchitecture", package: "swift-composable-architecture"),
         ]),
+        .testTarget(name: "TrailCoreTests", dependencies: [
+            "TrailDomain", "TrailData", "TrailFeatures",
+            .product(name: "ComposableArchitecture", package: "swift-composable-architecture"),
+        ]),
     ]
 )

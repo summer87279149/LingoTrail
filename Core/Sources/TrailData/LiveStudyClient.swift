@@ -5,6 +5,54 @@ import TrailDomain
 package enum LiveStudyClient {
     private static let service = Service()
 
+    package static func activateWatchBridge() {
+        #if canImport(WatchConnectivity) && os(iOS)
+        WatchConnectivityReceiver.shared.startIfNeeded()
+        #endif
+    }
+
+    static func ingestStagedWatchAudio(
+        stagingURL: URL,
+        fileId: String,
+        expectedSha256: String,
+        sessionId: String?,
+        segmentStartMs: Int64,
+        segmentEndMs: Int64,
+        durationMs: Int64,
+        bookmarksMs: [Int64]
+    ) async {
+        do {
+            let repo = try await service.storage()
+            let savedID = try await repo.receiveWatchAudio(
+                from: stagingURL,
+                fileId: fileId,
+                expectedSha256: expectedSha256,
+                sessionId: sessionId,
+                segmentStartMs: segmentStartMs,
+                segmentEndMs: segmentEndMs,
+                durationMs: durationMs,
+                bookmarksMs: bookmarksMs
+            )
+            let recentAll = (try? await repo.recentAcknowledgedAudioIDs()) ?? [savedID]
+            #if canImport(WatchConnectivity) && os(iOS)
+            WatchConnectivityReceiver.shared.sendReceiptsToWatch(fileID: savedID, recentAllIDs: recentAll)
+            #endif
+            WatchEventBroadcaster.shared.notify()
+            try? await service.flush(force: true)
+            WatchEventBroadcaster.shared.notify()
+        } catch {
+            try? FileManager.default.removeItem(at: stagingURL)
+        }
+    }
+
+    static func watchReceiptStatus(for fileIDs: [String]) async throws -> (acknowledged: [String], missing: [String]) {
+        try await service.storage().watchReceiptStatus(for: fileIDs)
+    }
+
+    static func recentAcknowledgedWatchAudioIDs() async throws -> [String] {
+        try await service.storage().recentAcknowledgedAudioIDs()
+    }
+
     package static func askSiri(original: String?, context: String?, question: String?) async throws -> (String, String) {
         try await service.storage().submitSiri(original: original, context: context, question: question)
     }
@@ -36,6 +84,7 @@ package enum LiveStudyClient {
     }
 
     package static var client: StudyClient {
+        activateWatchBridge()
         return StudyClient(
             list: { try await service.storage().studies() },
             submit: { try await service.storage().submit($0, jpeg: $1, question: $2) },
@@ -48,7 +97,11 @@ package enum LiveStudyClient {
             cancelRejected: { try await service.storage().cancelRejected($0) },
             connection: { await service.connection() },
             connect: { try await service.connect() },
-            watchNetwork: networkChanges
+            watchNetwork: networkChanges,
+            watchAudioEvents: { WatchEventBroadcaster.shared.stream() },
+            watchRecordings: { try await service.watchRecordings() },
+            watchTranscript: { try await service.watchTranscript($0) },
+            selectWatchTranscript: { try await service.selectWatchTranscript($0) }
         )
     }
 
@@ -67,7 +120,15 @@ package enum LiveStudyClient {
 private actor Service {
     private var repository: StudyRepository?
     private var isFlushing = false
-    private let address = URL(string: "http://macmini.sgponte:8792")!
+    private let address: URL = {
+        #if targetEnvironment(simulator)
+        if let raw = ProcessInfo.processInfo.environment["LINGOTRAIL_TEST_MAC_URL"],
+           let custom = URL(string: raw) {
+            return custom
+        }
+        #endif
+        return URL(string: "http://macmini.sgponte:8792")!
+    }()
     private let connectedKey = "LingoTrail.PonteConnected.v1"
 
     func storage() throws -> StudyRepository {
@@ -99,12 +160,137 @@ private actor Service {
         return MacConnection(address: address.absoluteString)
     }
 
+    func watchRecordings() async throws -> [WatchRecordingItem] {
+        let store = try storage()
+        let localRecords = try await store.localAudioRecords()
+        let localByID = Dictionary(uniqueKeysWithValues: localRecords.map { ($0.fileId, $0) })
+
+        var remoteList: [MacAPI.RemoteIntakeStatus] = []
+        if let api = try connectedAPI() {
+            // Upload any pending audio first so Mac starts transcribing right away
+            if let uploads = try? await store.pendingAudioUploads(), !uploads.isEmpty {
+                for audio in uploads {
+                    if (try? await api.uploadAudio(audio)) != nil {
+                        try? await store.audioReceivedByMac(audio.id)
+                    }
+                }
+            }
+            remoteList = (try? await api.audioFiles()) ?? []
+        }
+
+        let refreshedLocal = (try? await store.localAudioRecords()) ?? localRecords
+        let refreshedLocalByID = Dictionary(uniqueKeysWithValues: refreshedLocal.map { ($0.fileId, $0) })
+
+        var merged: [WatchRecordingItem] = []
+        var seen: Set<String> = []
+
+        for remote in remoteList {
+            seen.insert(remote.fileId)
+            let loc = refreshedLocalByID[remote.fileId] ?? localByID[remote.fileId]
+            merged.append(WatchRecordingItem(
+                fileId: remote.fileId,
+                sessionId: loc?.sessionId,
+                byteCount: remote.byteCount,
+                createdAtMs: remote.createdAtMs,
+                segmentStartMs: loc?.segmentStartMs ?? 0,
+                segmentEndMs: loc?.segmentEndMs ?? 0,
+                bookmarksMs: loc?.bookmarksMs ?? [],
+                localPendingUpload: false,
+                macState: remote.state,
+                transcriptionState: remote.transcriptionState,
+                latestTranscriptVersion: remote.latestTranscriptVersion,
+                error: remote.error
+            ))
+        }
+
+        for loc in refreshedLocal where !seen.contains(loc.fileId) {
+            merged.append(WatchRecordingItem(
+                fileId: loc.fileId,
+                sessionId: loc.sessionId,
+                byteCount: loc.byteCount,
+                createdAtMs: loc.createdAtMs,
+                segmentStartMs: loc.segmentStartMs,
+                segmentEndMs: loc.segmentEndMs,
+                bookmarksMs: loc.bookmarksMs,
+                localPendingUpload: loc.pendingUpload,
+                macState: loc.pendingUpload ? nil : "received",
+                transcriptionState: nil,
+                latestTranscriptVersion: nil,
+                error: nil
+            ))
+        }
+
+        return merged.sorted {
+            if $0.createdAtMs != $1.createdAtMs { return $0.createdAtMs > $1.createdAtMs }
+            return $0.fileId < $1.fileId
+        }
+    }
+
+    func watchTranscript(_ fileId: String) async throws -> WatchTranscriptDocument {
+        guard let api = try connectedAPI() else {
+            throw TrailError.message("请先连接 Mac，再查看录音转写结果。")
+        }
+        return try await api.transcript(fileId)
+    }
+
+    func selectWatchTranscript(_ draft: WatchSelectionDraft) async throws -> String {
+        let store = try storage()
+        let candidateID = try await store.enqueueWatchSelection(draft)
+        if let api = try connectedAPI() {
+            let pendingAll = try await store.pendingWatchSelections()
+            if let pending = pendingAll.first(where: { $0.candidateId == candidateID }) {
+                if let receipt = try? await api.selectTranscript(pending) {
+                    try await store.acknowledgeWatchSelection(candidateID, revision: receipt.resultingRevision)
+                    if let snapshot = try? await api.event(candidateID) {
+                        try await store.saveSnapshot(snapshot)
+                    }
+                }
+            }
+        }
+        return candidateID
+    }
+
     func flush(force: Bool) async throws {
         guard !isFlushing, let api = try connectedAPI() else { return }
         isFlushing = true
         defer { isFlushing = false }
         let store = try storage()
         if force { try await store.retryWaiting() }
+
+        // 1. Upload pending Watch audio files to Mac and clean iPhone copy only after Mac receipt
+        if let audioUploads = try? await store.pendingAudioUploads() {
+            for audio in audioUploads {
+                try Task.checkCancellation()
+                do {
+                    try await api.uploadAudio(audio)
+                    try await store.audioReceivedByMac(audio.id)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    break
+                }
+            }
+        }
+
+        // 2. Deliver pending Watch transcript selections (reusing persisted candidate_id)
+        if let selections = try? await store.pendingWatchSelections() {
+            for pending in selections {
+                try Task.checkCancellation()
+                do {
+                    let receipt = try await api.selectTranscript(pending)
+                    try await store.acknowledgeWatchSelection(pending.candidateId, revision: receipt.resultingRevision)
+                    if let snapshot = try? await api.event(pending.candidateId) {
+                        try await store.saveSnapshot(snapshot)
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    break
+                }
+            }
+        }
+
+        // 3. Deliver queued outbox commands
         while let command = try await store.nextCommand() {
             try Task.checkCancellation()
             do {
@@ -159,6 +345,10 @@ private actor Service {
         let store = try storage()
         let snapshot = try await api.event(id)
         try await store.saveSnapshot(snapshot)
+    }
+
+    func observe(_ id: String) async throws {
+        try await observe(id) {}
     }
 
     func observe(_ id: String, didUpdate: @escaping @Sendable () async -> Void) async throws {

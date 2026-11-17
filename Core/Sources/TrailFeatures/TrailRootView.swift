@@ -3,6 +3,7 @@ import ComposableArchitecture
 import CryptoKit
 import Foundation
 import SwiftUI
+import TrailData
 import TrailDomain
 
 @MainActor
@@ -12,6 +13,10 @@ public struct TrailRootView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     public init() {}
+
+    public static func activateBackgroundBridges() {
+        LiveStudyClient.activateWatchBridge()
+    }
 
     public static func askAboutSelection(question: String?) async -> String {
         await applicationStore.send(.shortcut(question)).finish()
@@ -117,6 +122,18 @@ public struct TrailRootView: View {
                 .background(.bar)
             }
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        store.send(.openWatchRecordings)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "applewatch.radiowaves.left.and.right")
+                            Text(store.watchRecordingCount > 0 ? "手表录音(\(store.watchRecordingCount))" : "手表录音")
+                                .font(.subheadline)
+                        }
+                    }
+                    .accessibilityIdentifier("open-watch-recordings")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     if store.mac == nil {
                         Button { store.send(.openConnection) } label: {
@@ -146,6 +163,9 @@ public struct TrailRootView: View {
         }
         .sheet(item: $store.scope(state: \.connection, action: \.connection)) { connection in
             ConnectionView(store: connection)
+        }
+        .sheet(item: $store.scope(state: \.watchRecordings, action: \.watchRecordings)) { watchRecs in
+            WatchRecordingsView(store: watchRecs)
         }
         .alert("学习记录", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.send(.clearError) } })) {
             Button("好") {}
@@ -210,8 +230,13 @@ public struct TrailRootView: View {
     }
 
     private func studyRow(_ item: LocalStudy) -> some View {
-        HStack(spacing: 13) {
-            Image(systemName: "text.below.photo")
+        let iconName: String = switch item.resolvedSource {
+        case "watch": "waveform"
+        case "siri": "sparkles"
+        default: "text.below.photo"
+        }
+        return HStack(spacing: 13) {
+            Image(systemName: iconName)
                 .font(.system(size: 18, weight: .medium))
                 .frame(width: 40, height: 40)
                 .foregroundStyle(TrailStyle.accent)

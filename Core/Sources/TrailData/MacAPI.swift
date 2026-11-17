@@ -9,6 +9,7 @@ struct APIError: LocalizedError {
         switch (status, code) {
         case (401, _): "Mac 还没开启 Ponte 直连。"
         case (409, "revision_conflict"): "另一台设备改过这条学习记录。请选择要保留的内容。"
+        case (409, "transcript_not_ready"): "Mac 正在转写这段录音，请稍候刷新。"
         case (409, _): "Mac 上的记录状态已变。请核对后再操作。"
         case (_, "photo_text_unavailable"): "这台 Mac 暂时不支持模型读图。可以手动补一句原文。"
         case (_, "photo_text_failed"): "模型没能读出可保存的原文。可以手动补一句原文再试。"
@@ -104,6 +105,94 @@ final class MacAPI: Sendable {
         guard ["received", "processing", "processed"].contains(response.state) else {
             throw APIError(status: 409, code: "photo_unavailable")
         }
+    }
+
+    struct RemoteIntakeStatus: Decodable, Sendable {
+        let fileId: String
+        let kind: String
+        let sha256: String
+        let byteCount: Int
+        let state: String
+        let hasLocalFile: Bool
+        let latestTranscriptVersion: Int?
+        let transcriptionState: String?
+        let createdAtMs: Int64
+        let processedAtMs: Int64?
+        let error: String?
+    }
+
+    struct SelectionReceipt: Decodable, Sendable {
+        let candidateId: String
+        let eventId: String
+        let commandId: String
+        let resultingRevision: Int
+        let messageId: String?
+        let state: String
+    }
+
+    func uploadAudio(_ audio: StudyRepository.AudioUpload) async throws {
+        struct Response: Decodable {
+            let fileId: String
+            let sha256: String
+            let byteCount: Int
+            let state: String
+        }
+        var upload = request("v1/intake/" + audio.id, method: "PUT")
+        upload.httpBody = audio.data
+        upload.setValue(String(audio.data.count), forHTTPHeaderField: "Content-Length")
+        upload.setValue("audio/mp4", forHTTPHeaderField: "Content-Type")
+        upload.setValue("audio", forHTTPHeaderField: "X-File-Kind")
+        upload.setValue(audio.digest, forHTTPHeaderField: "X-Content-SHA256")
+        upload.setValue(audio.sessionId, forHTTPHeaderField: "X-Session-ID")
+        upload.setValue(String(audio.segmentStartMs), forHTTPHeaderField: "X-Segment-Start-Ms")
+        upload.setValue(String(audio.segmentEndMs), forHTTPHeaderField: "X-Segment-End-Ms")
+        if !audio.bookmarksMs.isEmpty {
+            upload.setValue(audio.bookmarksMs.map(String.init).joined(separator: ","), forHTTPHeaderField: "X-Audio-Bookmarks")
+        }
+        let response = try await result(Response.self, for: upload)
+        guard response.fileId == audio.id, response.sha256 == audio.digest, response.byteCount == audio.data.count else {
+            throw TrailError.message("录音回执校验失败，原文件仍保存在手机上。")
+        }
+        guard ["received", "processing", "processed", "purged"].contains(response.state) else {
+            throw APIError(status: 409, code: "audio_unavailable")
+        }
+    }
+
+    func audioFiles() async throws -> [RemoteIntakeStatus] {
+        try await result([RemoteIntakeStatus].self, for: request("v1/intake"))
+    }
+
+    func transcript(_ fileId: String) async throws -> WatchTranscriptDocument {
+        try await result(WatchTranscriptDocument.self, for: request("v1/intake/" + fileId + "/transcript"))
+    }
+
+    func selectTranscript(_ pending: StudyRepository.PendingWatchSelection) async throws -> SelectionReceipt {
+        struct RequestBody: Encodable {
+            let candidateId: String
+            let transcriptVersion: Int
+            let firstUnitId: String
+            let lastUnitId: String
+            let mode: String
+            let question: String?
+        }
+        let body = try APIJSON.encode(RequestBody(
+            candidateId: pending.candidateId,
+            transcriptVersion: pending.transcriptVersion,
+            firstUnitId: pending.firstUnitId,
+            lastUnitId: pending.lastUnitId,
+            mode: pending.mode,
+            question: pending.question
+        ))
+        let receipt = try await result(
+            SelectionReceipt.self,
+            for: request("v1/intake/" + pending.fileId + "/selections", method: "POST", body: body)
+        )
+        guard receipt.candidateId == pending.candidateId,
+              receipt.eventId == pending.candidateId,
+              receipt.resultingRevision > 0 else {
+            throw TrailError.message("Mac 返回的录音选句回执不完整。")
+        }
+        return receipt
     }
 
     func readPhoto(_ command: QueuedCommand) async throws -> PhotoText? {
