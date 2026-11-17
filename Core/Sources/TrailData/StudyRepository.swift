@@ -20,6 +20,13 @@ actor StudyRepository {
         try? store.executeScript("ALTER TABLE local_studies ADD COLUMN source TEXT")
         try? store.executeScript("ALTER TABLE local_studies ADD COLUMN mode TEXT")
         try? store.executeScript("ALTER TABLE intake_files ADD COLUMN metadata_json TEXT")
+        try? store.executeScript("ALTER TABLE intake_files ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0")
+        try? store.executeScript("ALTER TABLE intake_files ADD COLUMN next_attempt_at_ms INTEGER NOT NULL DEFAULT 0")
+        try? store.executeScript("ALTER TABLE watch_selections ADD COLUMN needs_attention INTEGER NOT NULL DEFAULT 0")
+        try? store.executeScript("ALTER TABLE watch_selections ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0")
+        try? store.executeScript("ALTER TABLE watch_selections ADD COLUMN next_attempt_at_ms INTEGER NOT NULL DEFAULT 0")
+        try? store.executeScript("ALTER TABLE watch_selections ADD COLUMN last_error TEXT")
+        try? store.executeScript("ALTER TABLE watch_selections ADD COLUMN error_code TEXT")
         if let stored = try store.read("SELECT value FROM settings WHERE key = 'namespace'", map: { $0.text(0) }).first ?? nil {
             namespace = stored
         } else {
@@ -40,7 +47,31 @@ actor StudyRepository {
                OR (o.state = 'acknowledged' AND o.resulting_revision > COALESCE(s.snapshot_revision, 0))
             ORDER BY o.local_sequence
             """, map: Self.readCommand)
-        let eventCommands = Dictionary(grouping: commands, by: \.eventId)
+        let watchIssues = try db.read("""
+            SELECT candidate_id, needs_attention, attempt, next_attempt_at_ms, last_error, error_code
+            FROM watch_selections
+            WHERE state = 'pending' AND (COALESCE(needs_attention, 0) != 0 OR last_error IS NOT NULL)
+            """) { row in
+            let cid = try row.required(row.text(0))
+            let attention = (row.integer(1) ?? 0) != 0
+            return QueuedCommand(
+                id: cid,
+                eventId: cid,
+                sequence: 0,
+                draft: CommandDraft(type: .createEvent),
+                initialRevision: nil,
+                body: Data(),
+                state: attention ? "needs_attention" : "queued",
+                attempt: Int(row.integer(2) ?? 0),
+                nextAttemptAtMs: row.integer(3) ?? 0,
+                lastError: row.text(4),
+                errorCode: row.text(5)
+            )
+        }
+        var eventCommands = Dictionary(grouping: commands, by: \.eventId)
+        for issue in watchIssues {
+            eventCommands[issue.eventId, default: []].insert(issue, at: 0)
+        }
         return try db.read("""
             SELECT id, input_json, question, created_at_ms, revision, snapshot_json, source, mode
               FROM local_studies ORDER BY created_at_ms DESC, id ASC
@@ -123,8 +154,11 @@ actor StudyRepository {
             let exists = try db.read("SELECT 1 FROM local_studies WHERE id = ?", [.text(eventID)]) { _ in true }
             guard exists.first == true else { throw TrailError.message("找不到这次学习。") }
             let predecessor = try db.read("""
-                SELECT 1 FROM outbox WHERE event_id = ? AND state NOT IN ('acknowledged', 'cancelled') LIMIT 1
-                """, [.text(eventID)]) { _ in true }
+                SELECT 1 FROM outbox WHERE event_id = ? AND state NOT IN ('acknowledged', 'cancelled')
+                UNION ALL
+                SELECT 1 FROM watch_selections WHERE candidate_id = ? AND state = 'pending'
+                LIMIT 1
+                """, [.text(eventID), .text(eventID)]) { _ in true }
             return try insert(draft, eventID: eventID, initialRevision: predecessor.isEmpty ? observedRevision : nil)
         }
     }
@@ -176,6 +210,9 @@ actor StudyRepository {
             SELECT \(Self.commandColumns)
               FROM outbox o
              WHERE o.state IN ('queued', 'sending') AND o.next_attempt_at_ms <= ?
+               AND NOT EXISTS (
+                   SELECT 1 FROM watch_selections w
+                    WHERE w.candidate_id = o.event_id AND w.state = 'pending')
                AND NOT EXISTS (
                    SELECT 1 FROM outbox p
                     WHERE p.event_id = o.event_id AND p.local_sequence < o.local_sequence
@@ -291,12 +328,22 @@ actor StudyRepository {
 
     func retryWaiting() throws {
         try db.execute("UPDATE outbox SET next_attempt_at_ms = 0 WHERE state IN ('queued', 'sending')")
+        try db.execute("UPDATE intake_files SET next_attempt_at_ms = 0 WHERE kind = 'audio' AND state NOT IN ('received', 'needs_attention')")
+        try db.execute("UPDATE watch_selections SET next_attempt_at_ms = 0 WHERE state = 'pending' AND COALESCE(needs_attention, 0) = 0")
     }
 
     func retryAfterPairing() throws {
         try db.execute("""
             UPDATE outbox SET state = 'queued', next_attempt_at_ms = 0, last_error = NULL, error_code = NULL
              WHERE state = 'needs_attention' AND error_code = 'unpaired'
+            """)
+        try db.execute("""
+            UPDATE intake_files SET state = 'receiving', next_attempt_at_ms = 0, error = NULL
+             WHERE kind = 'audio' AND state = 'needs_attention'
+            """)
+        try db.execute("""
+            UPDATE watch_selections SET needs_attention = 0, next_attempt_at_ms = 0, last_error = NULL, error_code = NULL
+             WHERE state = 'pending' AND COALESCE(needs_attention, 0) != 0 AND error_code = 'unpaired'
             """)
         try retryWaiting()
     }
@@ -438,6 +485,7 @@ actor StudyRepository {
         let segmentEndMs: Int64
         let recordedAtMs: Int64?
         let bookmarksMs: [Int64]
+        let attempt: Int
     }
 
     struct PendingWatchSelection: Sendable {
@@ -448,6 +496,7 @@ actor StudyRepository {
         let lastUnitId: String
         let mode: String
         let question: String?
+        let attempt: Int
     }
 
     struct LocalAudioRecord: Sendable {
@@ -559,23 +608,30 @@ actor StudyRepository {
             """, [.integer(Int64(limit))], map: { $0.text(0) }).compactMap { $0 }
     }
 
-    func hasPendingWatchWork() throws -> Bool {
+    func hasPendingWatchWork(nowMs: Int64 = nowInMilliseconds()) throws -> Bool {
         let hasAudio = try db.read("""
-            SELECT 1 FROM intake_files WHERE kind = 'audio' AND state != 'received' AND relative_path IS NOT NULL LIMIT 1
-            """) { _ in true }.first == true
+            SELECT 1 FROM intake_files
+            WHERE kind = 'audio' AND state NOT IN ('received', 'needs_attention')
+              AND relative_path IS NOT NULL AND COALESCE(next_attempt_at_ms, 0) <= ?
+            LIMIT 1
+            """, [.integer(nowMs)]) { _ in true }.first == true
         if hasAudio { return true }
         return try db.read("""
-            SELECT 1 FROM watch_selections WHERE state = 'pending' LIMIT 1
-            """) { _ in true }.first == true
+            SELECT 1 FROM watch_selections
+            WHERE state = 'pending' AND COALESCE(needs_attention, 0) = 0
+              AND COALESCE(next_attempt_at_ms, 0) <= ?
+            LIMIT 1
+            """, [.integer(nowMs)]) { _ in true }.first == true
     }
 
-    func pendingAudioUploads() throws -> [AudioUpload] {
+    func pendingAudioUploads(nowMs: Int64 = nowInMilliseconds()) throws -> [AudioUpload] {
         try db.read("""
-            SELECT file_id, relative_path, sha256, metadata_json
+            SELECT file_id, relative_path, sha256, metadata_json, COALESCE(attempt, 0)
             FROM intake_files
-            WHERE kind = 'audio' AND state != 'received' AND relative_path IS NOT NULL
+            WHERE kind = 'audio' AND state NOT IN ('received', 'needs_attention')
+              AND relative_path IS NOT NULL AND COALESCE(next_attempt_at_ms, 0) <= ?
             ORDER BY created_at_ms ASC
-            """) { row in
+            """, [.integer(nowMs)]) { row in
             let id = try row.required(row.text(0))
             let rel = try row.required(row.text(1))
             let expectedDigest = try row.required(row.text(2))
@@ -584,6 +640,7 @@ actor StudyRepository {
                 throw TrailError.message("手机暂存录音摘要校验失败，已保留原文件。")
             }
             let meta = row.text(3).flatMap { try? APIJSON.decode(StoredAudioMetadata.self, from: Data($0.utf8)) }
+            let attempt = Int(row.integer(4) ?? 0)
             return AudioUpload(
                 id: id,
                 data: data,
@@ -592,9 +649,25 @@ actor StudyRepository {
                 segmentStartMs: meta?.segmentStartMs ?? 0,
                 segmentEndMs: meta?.segmentEndMs ?? 60_000,
                 recordedAtMs: meta?.recordedAtMs,
-                bookmarksMs: meta?.bookmarksMs ?? []
+                bookmarksMs: meta?.bookmarksMs ?? [],
+                attempt: attempt
             )
         }
+    }
+
+    func rememberAudioUploadFailure(_ id: String, attempt: Int, message: String, needsAttention: Bool) throws {
+        let delay = min(60_000, 1000 * (1 << min(attempt, 6)))
+        let jitter = Int64.random(in: 0...Int64(delay / 5))
+        try db.execute("""
+            UPDATE intake_files
+               SET state = ?, attempt = COALESCE(attempt, 0) + 1, next_attempt_at_ms = ?, error = ?
+             WHERE file_id = ? AND kind = 'audio' AND state != 'received'
+            """, [
+                .text(needsAttention ? "needs_attention" : "receiving"),
+                .integer(nowInMilliseconds() + Int64(delay) + jitter),
+                .text(message),
+                .text(id)
+            ])
     }
 
     func audioReceivedByMac(_ id: String) throws {
@@ -607,8 +680,9 @@ actor StudyRepository {
             }
         }
         try db.execute("""
-            UPDATE intake_files SET state = 'received', relative_path = NULL, processed_at_ms = ?
-            WHERE file_id = ? AND kind = 'audio'
+            UPDATE intake_files
+               SET state = 'received', relative_path = NULL, processed_at_ms = ?, error = NULL, next_attempt_at_ms = 0
+             WHERE file_id = ? AND kind = 'audio'
             """, [.integer(nowInMilliseconds()), .text(id)])
     }
 
@@ -679,11 +753,13 @@ actor StudyRepository {
         return candidateID
     }
 
-    func pendingWatchSelections() throws -> [PendingWatchSelection] {
+    func pendingWatchSelections(nowMs: Int64 = nowInMilliseconds()) throws -> [PendingWatchSelection] {
         try db.read("""
-            SELECT candidate_id, file_id, transcript_version, first_unit_id, last_unit_id, mode, question
-            FROM watch_selections WHERE state = 'pending' ORDER BY created_at_ms ASC
-            """) { row in
+            SELECT candidate_id, file_id, transcript_version, first_unit_id, last_unit_id, mode, question, COALESCE(attempt, 0)
+            FROM watch_selections
+            WHERE state = 'pending' AND COALESCE(needs_attention, 0) = 0 AND COALESCE(next_attempt_at_ms, 0) <= ?
+            ORDER BY created_at_ms ASC
+            """, [.integer(nowMs)]) { row in
             PendingWatchSelection(
                 candidateId: try row.required(row.text(0)),
                 fileId: try row.required(row.text(1)),
@@ -691,17 +767,38 @@ actor StudyRepository {
                 firstUnitId: try row.required(row.text(3)),
                 lastUnitId: try row.required(row.text(4)),
                 mode: try row.required(row.text(5)),
-                question: row.text(6)
+                question: row.text(6),
+                attempt: Int(row.integer(7) ?? 0)
             )
         }
+    }
+
+    func rememberWatchSelectionFailure(_ candidateID: String, attempt: Int, message: String, code: String?, needsAttention: Bool) throws {
+        let delay = min(60_000, 1000 * (1 << min(attempt, 6)))
+        let jitter = Int64.random(in: 0...Int64(delay / 5))
+        try db.execute("""
+            UPDATE watch_selections
+               SET needs_attention = ?, attempt = COALESCE(attempt, 0) + 1, next_attempt_at_ms = ?,
+                   last_error = ?, error_code = ?
+             WHERE candidate_id = ? AND state = 'pending'
+            """, [
+                .integer(needsAttention ? 1 : 0),
+                .integer(nowInMilliseconds() + Int64(delay) + jitter),
+                .text(message),
+                SQLValue(code),
+                .text(candidateID)
+            ])
     }
 
     func acknowledgeWatchSelection(_ candidateID: String, revision: Int) throws {
         try db.transaction {
             try db.execute("UPDATE local_studies SET revision = ? WHERE id = ?",
                            [.integer(Int64(revision)), .text(candidateID)])
-            try db.execute("UPDATE watch_selections SET state = 'acknowledged' WHERE candidate_id = ?",
-                           [.text(candidateID)])
+            try db.execute("""
+                UPDATE watch_selections
+                   SET state = 'acknowledged', needs_attention = 0, last_error = NULL, error_code = NULL, next_attempt_at_ms = 0
+                 WHERE candidate_id = ?
+                """, [.text(candidateID)])
         }
     }
 
@@ -729,6 +826,7 @@ actor StudyRepository {
         CREATE TABLE IF NOT EXISTS intake_files (
             file_id TEXT PRIMARY KEY, owner_namespace TEXT NOT NULL, kind TEXT NOT NULL,
             sha256 TEXT NOT NULL, byte_count INTEGER NOT NULL, relative_path TEXT,
+            metadata_json TEXT, attempt INTEGER NOT NULL DEFAULT 0, next_attempt_at_ms INTEGER NOT NULL DEFAULT 0,
             state TEXT NOT NULL, created_at_ms INTEGER NOT NULL, processed_at_ms INTEGER,
             delete_after_ms INTEGER, error TEXT
         );
@@ -751,6 +849,11 @@ actor StudyRepository {
             last_unit_id TEXT NOT NULL,
             mode TEXT NOT NULL,
             question TEXT,
+            needs_attention INTEGER NOT NULL DEFAULT 0,
+            attempt INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at_ms INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            error_code TEXT,
             state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'acknowledged')),
             created_at_ms INTEGER NOT NULL
         );

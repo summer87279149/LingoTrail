@@ -206,4 +206,155 @@ struct WatchWorkflowTests {
         #expect(sent?.lastUnitId == "v1-u2")
         #expect(sent?.mode == .correction)
     }
+
+    @Test("Watch audio uploads and transcript selections apply exponential backoff, stop on 409/422 needs_attention, and order discard after pending Watch creation")
+    func backoffNeedsAttentionAndDiscardOrdering() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appending(path: "lingotrail-watch-backoff-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repo = try StudyRepository(directory: tempDir)
+        let audioBytes = Data("backoff-test-m4a-payload".utf8)
+        let digest = SHA256.hash(data: audioBytes).map { String(format: "%02x", $0) }.joined()
+        let fileID = UUID().uuidString.lowercased()
+        let stage = tempDir.appending(path: "stage.m4a")
+        try audioBytes.write(to: stage)
+
+        _ = try await repo.receiveWatchAudio(
+            from: stage,
+            fileId: fileID,
+            expectedSha256: digest,
+            sessionId: nil,
+            segmentStartMs: 0,
+            segmentEndMs: 5_000,
+            durationMs: 5_000,
+            recordedAtMs: 1_794_900_000_000,
+            bookmarksMs: []
+        )
+        #expect(try await repo.hasPendingWatchWork() == true)
+
+        // Transient failure schedules exponential backoff — not due immediately
+        try await repo.rememberAudioUploadFailure(fileID, attempt: 0, message: "Ponte 暂时不可用", needsAttention: false)
+        #expect(try await repo.hasPendingWatchWork() == false)
+        #expect(try await repo.pendingAudioUploads().isEmpty)
+
+        // Manual / network-recovery force flush resets backoff immediately
+        try await repo.retryWaiting()
+        #expect(try await repo.hasPendingWatchWork() == true)
+        #expect(try await repo.pendingAudioUploads().count == 1)
+
+        // Permanent 409/422 marks needs_attention and stops automatic retries even after retryWaiting()
+        try await repo.rememberAudioUploadFailure(fileID, attempt: 1, message: "冲突", needsAttention: true)
+        try await repo.retryWaiting()
+        #expect(try await repo.hasPendingWatchWork() == false)
+        #expect(try await repo.pendingAudioUploads().isEmpty)
+
+        // Mark audio received, then enqueue a Watch selection while Mac is unreachable
+        try await repo.audioReceivedByMac(fileID)
+        let candidateID = try await repo.enqueueWatchSelection(WatchSelectionDraft(
+            fileId: fileID,
+            transcriptVersion: 1,
+            firstUnitId: "v1-u0",
+            lastUnitId: "v1-u0",
+            mode: .comprehension,
+            selectedText: "Let's wrap this up before noon.",
+            contextText: nil,
+            question: nil
+        ))
+        #expect(try await repo.hasPendingWatchWork() == true)
+
+        // User taps "移到已放弃" (discard) BEFORE Mac acknowledges the Watch selection!
+        _ = try await repo.enqueue(CommandDraft(type: .discard), eventID: candidateID, observedRevision: nil)
+        let studiesWhileOffline = try await repo.studies()
+        #expect(studiesWhileOffline.first?.isDiscarded == true)
+        // Outbox MUST wait for watch_selections creation to receive revision 1 first!
+        #expect(try await repo.nextCommand() == nil)
+
+        // Selection transient failure backs off without wedging discard
+        try await repo.rememberWatchSelectionFailure(
+            candidateID, attempt: 0, message: "连接超时", code: nil, needsAttention: false
+        )
+        #expect(try await repo.hasPendingWatchWork() == false)
+        let studiesWithError = try await repo.studies()
+        #expect(studiesWithError.first?.commands.first?.lastError == "连接超时")
+
+        // Once Watch selection receives revision 1 from Mac, discard becomes immediately ready with expected_revision = 1!
+        try await repo.acknowledgeWatchSelection(candidateID, revision: 1)
+        let nextCmd = try #require(try await repo.nextCommand())
+        #expect(nextCmd.draft.type == .discard)
+        let body = try await repo.freeze(nextCmd)
+        let obj = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect((obj["expected_revision"] as? Int) == 1)
+    }
+
+    @MainActor
+    @Test("WatchRecordingsFeature retries failed transcription and refreshes recording list")
+    func featureRetriesFailedTranscription() async throws {
+        let failedFileID = "22222222-3333-4444-8555-666666666666"
+        let retriedID = LockIsolated<String?>(nil)
+        var initial = WatchRecordingsFeature.State()
+        initial.isLoading = false
+        initial.recordings = [
+            WatchRecordingItem(
+                fileId: failedFileID,
+                sessionId: nil,
+                byteCount: 8192,
+                createdAtMs: 1_794_900_000_000,
+                segmentStartMs: 0,
+                segmentEndMs: 5_000,
+                bookmarksMs: [],
+                localPendingUpload: false,
+                macState: "failed",
+                transcriptionState: "failed",
+                latestTranscriptVersion: nil,
+                error: "service_restarted"
+            )
+        ]
+
+        let store = Store(initialState: initial) {
+            WatchRecordingsFeature()
+        } withDependencies: {
+            $0.study = StudyClient(
+                list: { [] },
+                submit: { _, _, _ in "" },
+                enqueue: { _, _, _ in },
+                supplyOriginal: { _, _ in },
+                flush: { _ in },
+                refresh: { _ in },
+                observe: { _, _ in },
+                resolveConflict: { _, _, _, _ in },
+                cancelRejected: { _ in },
+                connection: { MacConnection(address: "http://macmini.sgponte:8792") },
+                connect: { MacConnection(address: "http://macmini.sgponte:8792") },
+                watchNetwork: { AsyncStream { $0.finish() } },
+                watchAudioEvents: { AsyncStream { $0.finish() } },
+                watchRecordings: {
+                    [
+                        WatchRecordingItem(
+                            fileId: failedFileID,
+                            sessionId: nil,
+                            byteCount: 8192,
+                            createdAtMs: 1_794_900_000_000,
+                            segmentStartMs: 0,
+                            segmentEndMs: 5_000,
+                            bookmarksMs: [],
+                            localPendingUpload: false,
+                            macState: "processing",
+                            transcriptionState: "running",
+                            latestTranscriptVersion: nil,
+                            error: nil
+                        )
+                    ]
+                },
+                watchTranscript: { _ in throw TrailError.message("not ready") },
+                selectWatchTranscript: { _ in "" },
+                retryWatchTranscription: { id in
+                    retriedID.setValue(id)
+                }
+            )
+        }
+
+        await store.send(.retryTranscription(failedFileID)).finish()
+        #expect(retriedID.value == failedFileID)
+        #expect(store.state.recordings.first?.transcriptionState == "running")
+    }
 }

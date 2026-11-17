@@ -17,6 +17,8 @@ package struct StudyClient: Sendable {
     package var watchRecordings: @Sendable () async throws -> [WatchRecordingItem]
     package var watchTranscript: @Sendable (String) async throws -> WatchTranscriptDocument
     package var selectWatchTranscript: @Sendable (WatchSelectionDraft) async throws -> String
+    package var hasDueWatchWork: @Sendable () async throws -> Bool
+    package var retryWatchTranscription: @Sendable (String) async throws -> Void
 
     package init(
         list: @escaping @Sendable () async throws -> [LocalStudy],
@@ -34,7 +36,9 @@ package struct StudyClient: Sendable {
         watchAudioEvents: @escaping @Sendable () -> AsyncStream<Void>,
         watchRecordings: @escaping @Sendable () async throws -> [WatchRecordingItem],
         watchTranscript: @escaping @Sendable (String) async throws -> WatchTranscriptDocument,
-        selectWatchTranscript: @escaping @Sendable (WatchSelectionDraft) async throws -> String
+        selectWatchTranscript: @escaping @Sendable (WatchSelectionDraft) async throws -> String,
+        hasDueWatchWork: @escaping @Sendable () async throws -> Bool = { false },
+        retryWatchTranscription: @escaping @Sendable (String) async throws -> Void = { _ in }
     ) {
         self.list = list
         self.submit = submit
@@ -52,6 +56,8 @@ package struct StudyClient: Sendable {
         self.watchRecordings = watchRecordings
         self.watchTranscript = watchTranscript
         self.selectWatchTranscript = selectWatchTranscript
+        self.hasDueWatchWork = hasDueWatchWork
+        self.retryWatchTranscription = retryWatchTranscription
     }
 }
 

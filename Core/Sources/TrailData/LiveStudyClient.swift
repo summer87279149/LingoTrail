@@ -13,6 +13,7 @@ package enum LiveStudyClient {
 
     static func ingestStagedWatchAudio(
         stagingURL: URL,
+        sidecarURL: URL? = nil,
         fileId: String,
         expectedSha256: String,
         sessionId: String?,
@@ -22,6 +23,11 @@ package enum LiveStudyClient {
         recordedAtMs: Int64? = nil,
         bookmarksMs: [Int64]
     ) async {
+        defer {
+            if let sidecarURL {
+                try? FileManager.default.removeItem(at: sidecarURL)
+            }
+        }
         do {
             let repo = try await service.storage()
             let savedID = try await repo.receiveWatchAudio(
@@ -103,7 +109,9 @@ package enum LiveStudyClient {
             watchAudioEvents: { WatchEventBroadcaster.shared.stream() },
             watchRecordings: { try await service.watchRecordings() },
             watchTranscript: { try await service.watchTranscript($0) },
-            selectWatchTranscript: { try await service.selectWatchTranscript($0) }
+            selectWatchTranscript: { try await service.selectWatchTranscript($0) },
+            hasDueWatchWork: { (try? await service.storage().hasPendingWatchWork()) == true },
+            retryWatchTranscription: { try await service.retryWatchTranscription($0) }
         )
     }
 
@@ -169,19 +177,11 @@ private actor Service {
 
         var remoteList: [MacAPI.RemoteIntakeStatus] = []
         if let api = try connectedAPI() {
-            // Upload any pending audio first so Mac starts transcribing right away
-            if let uploads = try? await store.pendingAudioUploads(), !uploads.isEmpty {
-                for audio in uploads {
-                    if (try? await api.uploadAudio(audio)) != nil {
-                        try? await store.audioReceivedByMac(audio.id)
-                    }
-                }
-            }
             remoteList = (try? await api.audioFiles()) ?? []
         }
 
-        let refreshedLocal = (try? await store.localAudioRecords()) ?? localRecords
-        let refreshedLocalByID = Dictionary(uniqueKeysWithValues: refreshedLocal.map { ($0.fileId, $0) })
+        let refreshedLocal = localRecords
+        let refreshedLocalByID = localByID
 
         var merged: [WatchRecordingItem] = []
         var seen: Set<String> = []
@@ -235,17 +235,41 @@ private actor Service {
         return try await api.transcript(fileId)
     }
 
+    func retryWatchTranscription(_ fileId: String) async throws {
+        guard let api = try connectedAPI() else {
+            throw TrailError.message("请先连接 Mac，再重试录音转写。")
+        }
+        _ = try await api.retryAudioTranscription(fileId)
+    }
+
     func selectWatchTranscript(_ draft: WatchSelectionDraft) async throws -> String {
         let store = try storage()
         let candidateID = try await store.enqueueWatchSelection(draft)
         if let api = try connectedAPI() {
             let pendingAll = try await store.pendingWatchSelections()
             if let pending = pendingAll.first(where: { $0.candidateId == candidateID }) {
-                if let receipt = try? await api.selectTranscript(pending) {
+                do {
+                    let receipt = try await api.selectTranscript(pending)
                     try await store.acknowledgeWatchSelection(candidateID, revision: receipt.resultingRevision)
                     if let snapshot = try? await api.event(candidateID) {
                         try await store.saveSnapshot(snapshot)
                     }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    let apiError = error as? APIError
+                    let needsAttention = [401, 409, 413, 422].contains(apiError?.status ?? 0)
+                    let message = apiError?.localizedDescription
+                        ?? (error as? TrailError)?.localizedDescription
+                        ?? (error as? URLError).map(Self.connectionError)
+                        ?? "Mac 暂时无法连接，手机已保留所选片段。"
+                    try? await store.rememberWatchSelectionFailure(
+                        candidateID,
+                        attempt: pending.attempt,
+                        message: message,
+                        code: apiError?.status == 401 ? "unpaired" : apiError?.code,
+                        needsAttention: needsAttention
+                    )
                 }
             }
         }
@@ -269,7 +293,19 @@ private actor Service {
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
-                    break
+                    let apiError = error as? APIError
+                    let needsAttention = [401, 409, 413, 422].contains(apiError?.status ?? 0)
+                    let message = apiError?.localizedDescription
+                        ?? (error as? TrailError)?.localizedDescription
+                        ?? (error as? URLError).map(Self.connectionError)
+                        ?? "Mac 暂时无法连接，录音仍安全保留在手机。"
+                    try? await store.rememberAudioUploadFailure(
+                        audio.id,
+                        attempt: audio.attempt,
+                        message: message,
+                        needsAttention: needsAttention
+                    )
+                    if !needsAttention { return }
                 }
             }
         }
@@ -287,7 +323,20 @@ private actor Service {
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
-                    break
+                    let apiError = error as? APIError
+                    let needsAttention = [401, 409, 413, 422].contains(apiError?.status ?? 0)
+                    let message = apiError?.localizedDescription
+                        ?? (error as? TrailError)?.localizedDescription
+                        ?? (error as? URLError).map(Self.connectionError)
+                        ?? "Mac 暂时无法连接，手机已保留所选片段。"
+                    try? await store.rememberWatchSelectionFailure(
+                        pending.candidateId,
+                        attempt: pending.attempt,
+                        message: message,
+                        code: apiError?.status == 401 ? "unpaired" : apiError?.code,
+                        needsAttention: needsAttention
+                    )
+                    if !needsAttention { return }
                 }
             }
         }

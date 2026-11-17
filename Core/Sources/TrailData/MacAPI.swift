@@ -169,6 +169,10 @@ final class MacAPI: Sendable {
         try await result(WatchTranscriptDocument.self, for: request("v1/intake/" + fileId + "/transcript"))
     }
 
+    func retryAudioTranscription(_ fileId: String) async throws -> RemoteIntakeStatus {
+        try await result(RemoteIntakeStatus.self, for: request("v1/intake/" + fileId + "/retry", method: "POST", body: Data("{}".utf8)))
+    }
+
     func selectTranscript(_ pending: StudyRepository.PendingWatchSelection) async throws -> SelectionReceipt {
         struct RequestBody: Encodable {
             let candidateId: String

@@ -39,6 +39,18 @@ final class WatchEventBroadcaster: Sendable {
 final class WatchConnectivityReceiver: NSObject, WCSessionDelegate, @unchecked Sendable {
     static let shared = WatchConnectivityReceiver()
 
+    private struct StagedAudioSidecar: Codable, Sendable {
+        let stageID: String
+        let fileId: String
+        let expectedSha256: String
+        let sessionId: String?
+        let segmentStartMs: Int64
+        let segmentEndMs: Int64
+        let durationMs: Int64
+        let recordedAtMs: Int64?
+        let bookmarksMs: [Int64]
+    }
+
     private let activationLock = NSLock()
     private var activated = false
     private let stagingDirectory: URL
@@ -68,9 +80,54 @@ final class WatchConnectivityReceiver: NSObject, WCSessionDelegate, @unchecked S
         let already = activated
         activated = true
         activationLock.unlock()
-        guard !already, WCSession.isSupported() else { return }
+        guard !already else { return }
+        replayPendingStagedFiles()
+        guard WCSession.isSupported() else { return }
         WCSession.default.delegate = self
         WCSession.default.activate()
+    }
+
+    private func replayPendingStagedFiles() {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(at: stagingDirectory, includingPropertiesForKeys: [.contentModificationDateKey]) else {
+            return
+        }
+        var activeAudioNames = Set<String>()
+        for url in urls where url.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: url),
+                  let sidecar = try? JSONDecoder().decode(StagedAudioSidecar.self, from: data) else {
+                try? fm.removeItem(at: url)
+                continue
+            }
+            let audioName = "\(sidecar.stageID).m4a"
+            let audioURL = stagingDirectory.appending(path: audioName)
+            guard fm.fileExists(atPath: audioURL.path) else {
+                try? fm.removeItem(at: url)
+                continue
+            }
+            activeAudioNames.insert(audioName)
+            Task {
+                await LiveStudyClient.ingestStagedWatchAudio(
+                    stagingURL: audioURL,
+                    sidecarURL: url,
+                    fileId: sidecar.fileId,
+                    expectedSha256: sidecar.expectedSha256,
+                    sessionId: sidecar.sessionId,
+                    segmentStartMs: sidecar.segmentStartMs,
+                    segmentEndMs: sidecar.segmentEndMs,
+                    durationMs: sidecar.durationMs,
+                    recordedAtMs: sidecar.recordedAtMs,
+                    bookmarksMs: sidecar.bookmarksMs
+                )
+            }
+        }
+        let cutoff = Date().addingTimeInterval(-60)
+        for url in urls where url.pathExtension == "m4a" && !activeAudioNames.contains(url.lastPathComponent) {
+            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if mtime < cutoff {
+                try? fm.removeItem(at: url)
+            }
+        }
     }
 
     func sendReceiptsToWatch(fileID: String, recentAllIDs: [String]) {
@@ -123,19 +180,36 @@ final class WatchConnectivityReceiver: NSObject, WCSessionDelegate, @unchecked S
             ?? (meta["bookmarks_ms"] as? [Int64])
             ?? []
 
-        let stagedURL = stagingDirectory.appending(path: "\(UUID().uuidString.lowercased()).m4a")
+        let stageID = UUID().uuidString.lowercased()
+        let stagedURL = stagingDirectory.appending(path: "\(stageID).m4a")
+        let sidecarURL = stagingDirectory.appending(path: "\(stageID).json")
+        let sidecar = StagedAudioSidecar(
+            stageID: stageID,
+            fileId: fileID,
+            expectedSha256: sha,
+            sessionId: sessionID,
+            segmentStartMs: segStart,
+            segmentEndMs: segEnd,
+            durationMs: durationMs,
+            recordedAtMs: recordedAtMs,
+            bookmarksMs: bookmarks
+        )
         do {
             if FileManager.default.fileExists(atPath: stagedURL.path) {
                 try FileManager.default.removeItem(at: stagedURL)
             }
             try FileManager.default.copyItem(at: file.fileURL, to: stagedURL)
+            try JSONEncoder().encode(sidecar).write(to: sidecarURL, options: .atomic)
         } catch {
+            try? FileManager.default.removeItem(at: stagedURL)
+            try? FileManager.default.removeItem(at: sidecarURL)
             return
         }
 
         Task {
             await LiveStudyClient.ingestStagedWatchAudio(
                 stagingURL: stagedURL,
+                sidecarURL: sidecarURL,
                 fileId: fileID,
                 expectedSha256: sha,
                 sessionId: sessionID,

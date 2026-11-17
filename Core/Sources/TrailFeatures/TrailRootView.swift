@@ -41,8 +41,9 @@ public struct TrailRootView: View {
         }
         if let q = question?.nonBlank,
            let snapshot = item.snapshot,
+           let currentVer = snapshot.currentInput?.version,
            let lastAssistant = snapshot.messages
-               .filter({ $0.role == "assistant" && $0.generationStatus == "completed" })
+               .filter({ $0.role == "assistant" && $0.generationStatus == "completed" && $0.inputVersion == currentVer })
                .max(by: { $0.messageIndex < $1.messageIndex }) {
             return try await SiriStudy.followUp(event: item.id, message: lastAssistant.id, question: q)
         }

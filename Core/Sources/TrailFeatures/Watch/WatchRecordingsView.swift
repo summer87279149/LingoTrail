@@ -95,6 +95,8 @@ struct WatchRecordingsView: View {
         Button {
             if rec.canOpenTranscript {
                 store.send(.selectRecording(rec.fileId))
+            } else if rec.transcriptionState == "failed" {
+                store.send(.retryTranscription(rec.fileId))
             } else {
                 store.send(.refresh)
             }
@@ -149,7 +151,7 @@ struct WatchRecordingsView: View {
         case "queued", "running":
             return "Mac 正在用本地 Whisper 转写…"
         case "failed":
-            return "转写未完成（\(rec.error ?? "可稍后在工作台重试")）"
+            return "转写未完成（\(rec.error ?? "可重试")） · 点此重新转写"
         default:
             return "已上传到 Mac，等待转写"
         }

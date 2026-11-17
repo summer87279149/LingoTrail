@@ -68,6 +68,7 @@ struct WatchRecordingsFeature {
         case refresh
         case loadedRecordings([WatchRecordingItem])
         case selectRecording(String)
+        case retryTranscription(String)
         case closeTranscript
         case loadedTranscript(WatchTranscriptDocument)
         case tapUnit(Int)
@@ -139,6 +140,18 @@ struct WatchRecordingsFeature {
                         await send(.loadedTranscript(doc))
                     } catch {
                         await send(.failed(shownError(error, fallback: "暂时无法打开这段转写结果。")))
+                    }
+                }
+
+            case .retryTranscription(let fileId):
+                state.isLoading = true
+                state.error = nil
+                return .run { [study] send in
+                    do {
+                        try await study.retryWatchTranscription(fileId)
+                        await send(.refresh)
+                    } catch {
+                        await send(.failed(shownError(error, fallback: "暂时无法重试录音转写。")))
                     }
                 }
 

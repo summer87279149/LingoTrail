@@ -12,7 +12,7 @@ struct LibraryFeature {
         var mac: MacConnection?
         var studies: [LocalStudy] = []
         var watchRecordingCount = 0
-        var hasPendingWatchSync = false
+        var hasDueWatchSync = false
         var navigation: [String] = []
         var pendingNavigation: String?
         var showDiscarded = false
@@ -34,7 +34,8 @@ struct LibraryFeature {
         case reload
         case loadedStudies([LocalStudy])
         case reloadWatchSummary
-        case loadedWatchSummary(count: Int, hasPending: Bool)
+        case loadedWatchSummary(count: Int, hasDue: Bool)
+        case watchDueUpdated(Bool)
         case failed(String)
         case openCapture
         case openConnection
@@ -97,8 +98,10 @@ struct LibraryFeature {
                             await send(.reloadWatchSummary)
                         }
                     },
-                    .run { [clock] send in
+                    .run { [clock, study] send in
                         for await _ in clock.timer(interval: .seconds(1)) {
+                            let due = (try? await study.hasDueWatchWork()) == true
+                            await send(.watchDueUpdated(due))
                             await send(.flush(force: false))
                         }
                     }
@@ -126,14 +129,19 @@ struct LibraryFeature {
                 .cancellable(id: CancelID.reload, cancelInFlight: true)
             case .reloadWatchSummary:
                 return .run { [study] send in
+                    let due = (try? await study.hasDueWatchWork()) == true
                     if let recs = try? await study.watchRecordings() {
-                        let pending = recs.contains { $0.localPendingUpload }
-                        await send(.loadedWatchSummary(count: recs.count, hasPending: pending))
+                        await send(.loadedWatchSummary(count: recs.count, hasDue: due))
+                    } else {
+                        await send(.watchDueUpdated(due))
                     }
                 }
-            case let .loadedWatchSummary(count, hasPending):
+            case let .loadedWatchSummary(count, hasDue):
                 state.watchRecordingCount = count
-                state.hasPendingWatchSync = hasPending
+                state.hasDueWatchSync = hasDue
+                return .none
+            case .watchDueUpdated(let hasDue):
+                state.hasDueWatchSync = hasDue
                 return .none
             case .loadedStudies(let studies):
                 state.studies = studies
@@ -182,11 +190,11 @@ struct LibraryFeature {
                 return .none
             case .flush(let force):
                 guard state.mac != nil, !state.isFlushing,
-                      force || state.hasPendingWatchSync || state.studies.contains(where: {
-                          ($0.resolvedSource == "watch" && $0.revision == nil)
-                              || $0.commands.contains { ["queued", "sending"].contains($0.state) && $0.nextAttemptAtMs <= nowInMilliseconds() }
+                      force || state.hasDueWatchSync || state.studies.contains(where: {
+                          $0.commands.contains { ["queued", "sending"].contains($0.state) && $0.nextAttemptAtMs <= nowInMilliseconds() }
                       }) else { return .none }
                 state.isFlushing = true
+                state.hasDueWatchSync = false
                 return .run { [study] send in
                     do { try await study.flush(force) }
                     catch is CancellationError { return }
