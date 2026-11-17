@@ -8,6 +8,10 @@ import Vision
 import TrailDomain
 
 package enum PhotoRecognition {
+    package static let maxLongSide = 1280
+    private static let maxCropSourceSide = 2560
+    package static let primaryJPEGQuality = 0.7
+
     @concurrent
     package static func prepare(_ data: Data, crop: CGRect? = nil, useVision: Bool = true) async throws -> PreparedPhoto {
         try Task.checkCancellation()
@@ -15,7 +19,7 @@ package enum PhotoRecognition {
               var image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: crop == nil ? 2048 : 4096
+                kCGImageSourceThumbnailMaxPixelSize: crop == nil ? maxLongSide : maxCropSourceSide
               ] as CFDictionary) else {
             throw TrailError.message("这张照片打不开，请换一张。")
         }
@@ -33,8 +37,8 @@ package enum PhotoRecognition {
         while min(image.width, image.height) >= 1 {
             try Task.checkCancellation()
             let longSide = max(image.width, image.height)
-            if longSide <= 2048 {
-                for quality in [0.85, 0.72, 0.55] {
+            if longSide <= maxLongSide {
+                for quality in [primaryJPEGQuality, 0.56, 0.42] {
                     let output = NSMutableData()
                     guard let writer = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil)
                     else { break }
@@ -48,7 +52,7 @@ package enum PhotoRecognition {
                 }
                 if jpeg != nil { break }
             }
-            let scale = min(2048.0 / Double(longSide), 0.8)
+            let scale = min(Double(maxLongSide) / Double(longSide), 0.8)
             let width = max(1, Int(Double(image.width) * scale))
             let height = max(1, Int(Double(image.height) * scale))
             guard width < image.width || height < image.height,

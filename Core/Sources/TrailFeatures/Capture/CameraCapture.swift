@@ -4,6 +4,9 @@ import SwiftUI
 import UIKit
 
 struct CameraCapture: View {
+    let directModelVision: Bool
+    let onToggleDirectModelVision: (Bool) -> Void
+    @Binding var question: String
     let onPhoto: (Data) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var camera = StillCamera()
@@ -13,30 +16,88 @@ struct CameraCapture: View {
     @State private var selected: PhotosPickerItem?
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
+        ZStack(alignment: .top) {
             Color.black.ignoresSafeArea()
             CameraPreview(session: camera.session).ignoresSafeArea()
-            Button { dismiss() } label: {
-                Image(systemName: "xmark").frame(width: 48, height: 48)
+            HStack(spacing: 12) {
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.body.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .background(.black.opacity(0.55), in: Circle())
+                }
+                .accessibilityLabel("关闭相机")
+                .disabled(busy)
+
+                Spacer()
+
+                Button {
+                    onToggleDirectModelVision(!directModelVision)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: directModelVision ? "sparkles" : "text.viewfinder")
+                            .font(.subheadline.weight(.semibold))
+                        Text(directModelVision ? "大模型直接识图：开" : "大模型直接识图：关")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 40)
+                    .foregroundStyle(directModelVision ? TrailStyle.forest : Color.white)
+                    .background(
+                        directModelVision ? TrailStyle.lime : Color.black.opacity(0.65),
+                        in: Capsule()
+                    )
+                    .overlay {
+                        if !directModelVision {
+                            Capsule().strokeBorder(.white.opacity(0.35), lineWidth: 1)
+                        }
+                    }
+                }
+                .accessibilityIdentifier("toggle-direct-model-vision")
+                .accessibilityLabel("大模型直接识图")
+                .accessibilityValue(directModelVision ? "开启" : "关闭")
+                .disabled(busy)
             }
-            .accessibilityLabel("关闭相机")
-            .disabled(busy)
-            .padding(12)
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
         }
         .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 12) {
+            VStack(spacing: 10) {
                 if busy { ProgressView("正在读取照片…").tint(.white) }
                 if let problem {
                     Text(problem).font(.subheadline).multilineTextAlignment(.center)
                 } else if !ready && !busy {
                     ProgressView("正在打开相机…").tint(.white)
                 }
+
+                Text(directModelVision
+                     ? "发低清小图给大模型，一次返回原句和讲解"
+                     : "手机本地免费识字，只发文字不传图")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.78))
+                    .multilineTextAlignment(.center)
+
+                TextField(
+                    "",
+                    text: $question,
+                    prompt: Text("想顺便问什么？（可不填，直接拍）").foregroundStyle(.white.opacity(0.5))
+                )
+                .font(.subheadline)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                .accessibilityIdentifier("camera-question-input")
+                .accessibilityLabel("想问什么")
+                .disabled(busy)
+
                 HStack {
                     PhotosPicker(selection: $selected, matching: .images) {
                         Image(systemName: "photo.on.rectangle").font(.title2)
                             .frame(width: 52, height: 52)
                     }
                     .accessibilityLabel("从相册选照片")
+                    .accessibilityIdentifier("pick-photo-from-album")
                     .disabled(busy)
                     Spacer()
                     Button {
@@ -53,12 +114,13 @@ struct CameraCapture: View {
                     .disabled(!ready || busy)
                     .opacity(ready && !busy ? 1 : 0.45)
                     .accessibilityLabel("拍照")
+                    .accessibilityIdentifier("camera-shutter")
                     Spacer()
                     Color.clear.frame(width: 52, height: 52).accessibilityHidden(true)
                 }
             }
-            .padding(.horizontal, 26)
-            .padding(.vertical, 13)
+            .padding(.horizontal, 22)
+            .padding(.vertical, 12)
             .background(.black.opacity(0.86))
         }
         .foregroundStyle(.white)
@@ -158,6 +220,9 @@ private final class StillCamera: NSObject, AVCapturePhotoCaptureDelegate, @unche
                     self.session.sessionPreset = .photo
                     self.session.addInput(input)
                     self.session.addOutput(self.output)
+                    if self.session.canSetSessionPreset(.hd1920x1080) {
+                        self.session.sessionPreset = .hd1920x1080
+                    }
                     self.session.commitConfiguration()
                 }
                 if !self.session.isRunning { self.session.startRunning() }

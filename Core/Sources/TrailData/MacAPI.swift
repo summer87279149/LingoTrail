@@ -202,21 +202,54 @@ final class MacAPI: Sendable {
         return receipt
     }
 
-    func readPhoto(_ command: QueuedCommand) async throws -> PhotoText? {
+    enum PhotoReadOutcome: Sendable {
+        case processing
+        case completedDirectStudy(selectedText: String, contextText: String?, receipt: CommandReceipt)
+        case completedTextOnly(PhotoText)
+    }
+
+    func readPhoto(_ command: QueuedCommand) async throws -> PhotoReadOutcome {
+        struct DirectStudySpec: Encodable {
+            let eventId: String
+            let sceneCategory: SceneCategory
+            let imageWidth: Int
+            let imageHeight: Int
+            let occurredAtMs: Int64?
+            let mode: String
+        }
         struct Request: Encodable {
             let requestId: String
             let question: String?
             let contextText: String?
+            let sceneDescription: String?
+            let directStudy: DirectStudySpec?
         }
         struct Response: Decodable {
             let requestId: String
             let state: String
             let selectedText: String?
             let contextText: String?
+            let eventId: String?
+            let resultingRevision: Int?
+            let messageId: String?
+            let errorCode: String?
         }
         guard let input = command.draft.input, let photo = input.contextPayload else { throw URLError(.cannotParseResponse) }
-        let body = try APIJSON.encode(Request(requestId: command.id, question: command.draft.question,
-                                              contextText: input.contextText))
+        let spec = DirectStudySpec(
+            eventId: command.eventId,
+            sceneCategory: photo.sceneCategory,
+            imageWidth: photo.imageWidth,
+            imageHeight: photo.imageHeight,
+            occurredAtMs: command.draft.occurredAtMs,
+            mode: "comprehension"
+        )
+        let body = try APIJSON.encode(Request(
+            requestId: command.id,
+            question: command.draft.question,
+            contextText: input.contextText,
+            sceneDescription: input.sceneDescription,
+            directStudy: spec
+        ))
         let response: Response
         do {
             response = try await result(Response.self, for: request("v1/intake/" + photo.photoId + "/photo-text",
@@ -227,15 +260,25 @@ final class MacAPI: Sendable {
         guard response.requestId == command.id else { throw URLError(.cannotParseResponse) }
         switch response.state {
         case "queued", "running":
-            return nil
+            return .processing
         case "completed":
             guard let text = response.selectedText?.nonBlank, text.utf8.count <= 64 * 1024,
                   (response.contextText?.utf8.count ?? 0) <= 256 * 1024 else {
                 throw APIError(status: 422, code: "photo_text_failed")
             }
-            return PhotoText(selectedText: text, contextText: response.contextText?.nonBlank)
+            if let rev = response.resultingRevision, rev > 0 {
+                let receipt = CommandReceipt(
+                    commandId: command.id,
+                    eventId: response.eventId ?? command.eventId,
+                    resultingRevision: rev,
+                    messageId: response.messageId,
+                    inputVersion: 1
+                )
+                return .completedDirectStudy(selectedText: text, contextText: response.contextText?.nonBlank, receipt: receipt)
+            }
+            return .completedTextOnly(PhotoText(selectedText: text, contextText: response.contextText?.nonBlank))
         case "failed":
-            throw APIError(status: 422, code: "photo_text_failed")
+            throw APIError(status: 422, code: response.errorCode ?? "photo_text_failed")
         default:
             throw URLError(.cannotParseResponse)
         }

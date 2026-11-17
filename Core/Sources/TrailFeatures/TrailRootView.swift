@@ -135,13 +135,6 @@ public struct TrailRootView: View {
                     }
                     .accessibilityIdentifier("open-watch-recordings")
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    if store.mac == nil {
-                        Button { store.send(.openConnection) } label: {
-                            Label("Mac 状态", systemImage: "laptopcomputer")
-                        }
-                    }
-                }
             }
             .navigationDestination(for: String.self) { id in
                 if let item = store.studies.first(where: { $0.id == id }) {
@@ -154,6 +147,7 @@ public struct TrailRootView: View {
                 }
             }
             .refreshable {
+                await store.send(.connectAutomatically).finish()
                 await store.send(.flush(force: true)).finish()
                 await store.send(.reload).finish()
             }
@@ -161,9 +155,6 @@ public struct TrailRootView: View {
         .tint(TrailStyle.accent)
         .fullScreenCover(item: $store.scope(state: \.capture, action: \.capture)) { capture in
             captureWithSiriContext(capture)
-        }
-        .sheet(item: $store.scope(state: \.connection, action: \.connection)) { connection in
-            ConnectionView(store: connection)
         }
         .sheet(item: $store.scope(state: \.watchRecordings, action: \.watchRecordings)) { watchRecs in
             WatchRecordingsView(store: watchRecs)

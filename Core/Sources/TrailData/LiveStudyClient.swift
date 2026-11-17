@@ -352,21 +352,30 @@ private actor Service {
                         try await api.upload(photo)
                         try await store.photoReceived(photo.id)
                     }
-                    let reading: PhotoText?
                     if command.body == nil, let input = command.draft.input,
                        command.draft.type == .createEvent, input.contextPayload?.ocrEngine == "model",
                        input.selectedText.nonBlank == nil {
-                        guard let result = try await api.readPhoto(command) else {
-                            try await store.rememberFailure(command, message: "Mac 正在用模型读图。", code: "reading_photo", needsAttention: false)
-                            continue
+                        switch try await api.readPhoto(command) {
+                        case .processing:
+                            try await store.deferWhileProcessing(command, delayMs: 1200)
+                            return
+                        case let .completedDirectStudy(selectedText, contextText, receipt):
+                            try await store.acknowledgeDirectPhoto(
+                                command,
+                                selectedText: selectedText,
+                                contextText: contextText,
+                                receipt: receipt
+                            )
+                        case let .completedTextOnly(reading):
+                            let body = try await store.freeze(command, reading: reading)
+                            let receipt = try await api.send(body)
+                            try await store.acknowledge(command, with: receipt)
                         }
-                        reading = result
                     } else {
-                        reading = nil
+                        let body = try await store.freeze(command, reading: nil)
+                        let receipt = try await api.send(body)
+                        try await store.acknowledge(command, with: receipt)
                     }
-                    let body = try await store.freeze(command, reading: reading)
-                    let receipt = try await api.send(body)
-                    try await store.acknowledge(command, with: receipt)
                 }
                 if let snapshot = try? await api.event(command.eventId) {
                     try await store.saveSnapshot(snapshot)
@@ -376,6 +385,9 @@ private actor Service {
             } catch {
                 try Task.checkCancellation()
                 let apiError = error as? APIError
+                if apiError?.status == 401 {
+                    UserDefaults.standard.set(false, forKey: connectedKey)
+                }
                 let needsAttention = [401, 409, 413, 422].contains(apiError?.status ?? 0)
                 let message = apiError?.localizedDescription ?? (error as? TrailError)?.localizedDescription
                     ?? (error as? URLError).map(Self.connectionError)

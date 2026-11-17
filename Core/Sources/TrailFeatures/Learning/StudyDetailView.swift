@@ -51,19 +51,16 @@ struct StudyDetailView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    if item.revision == nil && !isPaired {
-                        Button("连接 Mac", systemImage: "laptopcomputer") { store.send(.openConnection) }
-                    }
                     if !item.isDiscarded {
                         Button("修改原文", systemImage: "pencil") { beginEditing() }
                             .disabled(!canEditOriginal)
                         Button("移到已放弃", systemImage: "eye.slash") { send(.init(type: .discard)) }
                     }
                     Button("刷新", systemImage: "arrow.clockwise") {
+                        store.send(.connectAutomatically)
                         if item.revision != nil { store.send(.refresh(item.id)) }
                         store.send(.flush(force: true))
                     }
-                    .disabled(!isPaired)
                 } label: {
                     Label("学习操作", systemImage: "ellipsis.circle")
                 }
@@ -106,6 +103,7 @@ struct StudyDetailView: View {
             bottomActions
         }
         .refreshable {
+            await store.send(.connectAutomatically).finish()
             if item.revision != nil { await store.send(.refresh(item.id)).finish() }
             await store.send(.flush(force: true)).finish()
         }
@@ -145,7 +143,7 @@ struct StudyDetailView: View {
             Label(sourceLabelText, systemImage: sourceIconName)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(TrailStyle.accent)
-            Text(item.latestInput.selectedText.nonBlank ?? "等待 Mac 读图")
+            Text(item.latestInput.selectedText.nonBlank ?? "等待大模型识图提取原句…")
                 .font(.system(.title2, design: .serif).weight(.medium))
                 .foregroundStyle(TrailStyle.ink)
                 .textSelection(.enabled)
@@ -168,7 +166,14 @@ struct StudyDetailView: View {
                     Label("已保存在手机，连上 Mac 后自动发送", systemImage: "clock")
                         .font(.subheadline).foregroundStyle(.secondary)
                 } else if !item.commands.contains(where: { $0.state == "needs_attention" }) {
-                    ProgressView(item.resolvedSource == "watch" ? "正在发送到 Mac…" : "正在发送照片…").font(.subheadline)
+                    let progressTitle: String = if item.resolvedSource == "watch" {
+                        "正在发送到 Mac…"
+                    } else if item.input.contextPayload?.ocrEngine == "model" && item.latestInput.selectedText.nonBlank == nil {
+                        "正在由大模型识图并生成讲解…"
+                    } else {
+                        "正在发送到 Mac 生成讲解…"
+                    }
+                    ProgressView(progressTitle).font(.subheadline)
                 }
             } else if item.commands.contains(where: { ["queued", "sending"].contains($0.state) }) {
                 Label("有修改等待发送", systemImage: "clock")
@@ -244,13 +249,22 @@ struct StudyDetailView: View {
                 if ["failed", "interrupted"].contains(message.generationStatus) {
                     Text(message.generationStatus == "failed" ? "讲解未完成，可以重新试一次。" : "讲解中断，已有的内容还在。")
                         .font(.subheadline).foregroundStyle(.secondary)
-                    Button("重新讲解") {
-                        if let version = item.snapshot?.currentInput?.version {
-                            send(.init(type: .regenerate, inputVersion: version, replyToMessageId: message.id, usePhoto: false))
+                    HStack(spacing: 12) {
+                        if message.generationInputKind == "photo" && message.generationStatus == "failed" {
+                            Button("带图重新讲解") {
+                                if let version = item.snapshot?.currentInput?.version {
+                                    send(.init(type: .regenerate, inputVersion: version, replyToMessageId: message.id, usePhoto: true))
+                                }
+                            }
+                            .disabled(!canContinue || item.isDiscarded)
                         }
+                        Button(message.generationInputKind == "photo" && message.generationStatus == "failed" ? "仅按文字重讲" : "重新讲解") {
+                            if let version = item.snapshot?.currentInput?.version {
+                                send(.init(type: .regenerate, inputVersion: version, replyToMessageId: message.id, usePhoto: false))
+                            }
+                        }
+                        .disabled(!canContinue || item.isDiscarded)
                     }
-                    .disabled(!canContinue || item.isDiscarded)
-
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -275,7 +289,10 @@ struct StudyDetailView: View {
             Label(command.lastError ?? "这次修改需要处理。", systemImage: "exclamationmark.circle")
                 .font(.subheadline).foregroundStyle(.red)
             if command.errorCode == "unpaired" {
-                Button("检查 Mac 连接") { store.send(.openConnection) }
+                Button("重试自动连接 Mac") {
+                    store.send(.connectAutomatically)
+                    store.send(.flush(force: true))
+                }
             } else if command.errorCode == "revision_conflict", let snapshot = item.snapshot {
                 conflictDetails(command, snapshot)
                 Button("用我的修改") { store.send(.resolve(command.id, item.id, snapshot.event.revision, true)) }

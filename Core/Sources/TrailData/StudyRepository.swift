@@ -95,13 +95,30 @@ actor StudyRepository {
         }
     }
 
-    func submit(_ input: StudyInput, jpeg: Data, question: String?) throws -> String {
+    func submit(_ input: StudyInput, jpeg: Data?, question: String?) throws -> String {
         let id = newID()
-        guard let photoID = input.contextPayload?.photoId, UUID(uuidString: photoID) != nil, !jpeg.isEmpty, jpeg.count <= 8 * 1024 * 1024 else {
-            throw TrailError.message("照片无法保存，请重新选图。")
+        guard let photoID = input.contextPayload?.photoId, UUID(uuidString: photoID) != nil else {
+            throw TrailError.message("照片信息无效，请重新选图。")
         }
         let now = nowInMilliseconds()
         let draft = CommandDraft(type: .createEvent, input: input, question: question?.nonBlank, occurredAtMs: now)
+
+        guard let jpeg else {
+            // Local OCR text-only mode: do not store or upload the photo.
+            try draft.validate(allowAwaitingPhotoText: false)
+            try db.transaction {
+                try db.execute(
+                    "INSERT INTO local_studies (id, input_json, question, created_at_ms, source, mode) VALUES (?, ?, ?, ?, 'photo', 'comprehension')",
+                    [.text(id), .blob(try APIJSON.encode(input)), SQLValue(draft.question), .integer(now)]
+                )
+                try insert(draft, eventID: id, initialRevision: nil)
+            }
+            return id
+        }
+
+        guard !jpeg.isEmpty, jpeg.count <= 8 * 1024 * 1024 else {
+            throw TrailError.message("照片无法保存，请重新选图。")
+        }
         try draft.validate(allowAwaitingPhotoText: true)
         let total = try db.read("SELECT COALESCE(SUM(byte_count), 0) FROM intake_files WHERE relative_path IS NOT NULL",
                                 map: { $0.integer(0) ?? 0 }).first ?? 0
@@ -295,7 +312,7 @@ actor StudyRepository {
             try db.execute("UPDATE local_studies SET revision = ? WHERE id = ?",
                            [.integer(Int64(receipt.resultingRevision)), .text(command.eventId)])
             try db.execute("""
-                UPDATE outbox SET state = 'acknowledged', resulting_revision = ?, last_error = NULL, request_body = NULL,
+                UPDATE outbox SET state = 'acknowledged', resulting_revision = ?, last_error = NULL, error_code = NULL, request_body = NULL,
                                   acknowledged_at_ms = ? WHERE command_id = ?
                 """, [.integer(Int64(receipt.resultingRevision)), .integer(nowInMilliseconds()), .text(command.id)])
         }
@@ -303,6 +320,40 @@ actor StudyRepository {
         if let photoID = command.draft.input?.contextPayload?.photoId, command.draft.type == .createEvent {
             try? cleanReceivedPhoto(photoID)
         }
+    }
+
+    func acknowledgeDirectPhoto(_ command: QueuedCommand, selectedText: String, contextText: String?, receipt: CommandReceipt) throws {
+        guard receipt.commandId == command.id, receipt.eventId == command.eventId, receipt.resultingRevision > 0 else {
+            throw TrailError.message("Mac 回执里的编号不匹配，原问题仍保存在手机上。")
+        }
+        var updatedInput = command.draft.input ?? StudyInput(selectedText: selectedText, contextText: contextText)
+        updatedInput.selectedText = selectedText
+        if updatedInput.contextText == nil {
+            updatedInput.contextText = contextText
+        }
+        let encodedInput = try APIJSON.encode(updatedInput)
+        try db.transaction {
+            try db.execute(
+                "UPDATE local_studies SET input_json = ?, revision = ? WHERE id = ?",
+                [.blob(encodedInput), .integer(Int64(receipt.resultingRevision)), .text(command.eventId)]
+            )
+            try db.execute("""
+                UPDATE outbox SET state = 'acknowledged', resulting_revision = ?, last_error = NULL, error_code = NULL, request_body = NULL,
+                                  acknowledged_at_ms = ? WHERE command_id = ?
+                """, [.integer(Int64(receipt.resultingRevision)), .integer(nowInMilliseconds()), .text(command.id)])
+        }
+
+        if let photoID = command.draft.input?.contextPayload?.photoId {
+            try? cleanReceivedPhoto(photoID)
+        }
+    }
+
+    func deferWhileProcessing(_ command: QueuedCommand, delayMs: Int64 = 1200) throws {
+        try db.execute("""
+            UPDATE outbox
+               SET state = 'queued', next_attempt_at_ms = ?, last_error = NULL, error_code = 'reading_photo'
+             WHERE command_id = ? AND state IN ('queued', 'sending')
+            """, [.integer(nowInMilliseconds() + delayMs), .text(command.id)])
     }
 
     private func cleanReceivedPhoto(_ id: String) throws {

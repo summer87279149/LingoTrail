@@ -2,7 +2,7 @@ import Foundation
 
 package struct StudyClient: Sendable {
     package var list: @Sendable () async throws -> [LocalStudy]
-    package var submit: @Sendable (StudyInput, Data, String?) async throws -> String
+    package var submit: @Sendable (StudyInput, Data?, String?) async throws -> String
     package var enqueue: @Sendable (CommandDraft, String, Int?) async throws -> Void
     package var supplyOriginal: @Sendable (String, StudyInput) async throws -> Void
     package var flush: @Sendable (Bool) async throws -> Void
@@ -22,7 +22,7 @@ package struct StudyClient: Sendable {
 
     package init(
         list: @escaping @Sendable () async throws -> [LocalStudy],
-        submit: @escaping @Sendable (StudyInput, Data, String?) async throws -> String,
+        submit: @escaping @Sendable (StudyInput, Data?, String?) async throws -> String,
         enqueue: @escaping @Sendable (CommandDraft, String, Int?) async throws -> Void,
         supplyOriginal: @escaping @Sendable (String, StudyInput) async throws -> Void,
         flush: @escaping @Sendable (Bool) async throws -> Void,

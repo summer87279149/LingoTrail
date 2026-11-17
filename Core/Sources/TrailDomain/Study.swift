@@ -405,6 +405,20 @@ package struct CommandEnvelope: Encodable, Sendable {
 }
 
 package struct CommandReceipt: Codable, Sendable {
+    package init(
+        commandId: String,
+        eventId: String,
+        resultingRevision: Int,
+        messageId: String?,
+        inputVersion: Int?
+    ) {
+        self.commandId = commandId
+        self.eventId = eventId
+        self.resultingRevision = resultingRevision
+        self.messageId = messageId
+        self.inputVersion = inputVersion
+    }
+
     package let commandId: String
     package let eventId: String
     package let resultingRevision: Int
@@ -440,6 +454,7 @@ package struct StudyMessage: Codable, Identifiable, Sendable {
     package let inputVersion: Int
     package let messageIndex: Int
     package let role: String
+    package var generationInputKind: String? = nil
     package var generationStatus: String
     package var contentRevision: Int
     package var contentMarkdown: String

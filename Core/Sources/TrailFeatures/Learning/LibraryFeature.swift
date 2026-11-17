@@ -7,7 +7,6 @@ struct LibraryFeature {
     @ObservableState
     struct State {
         @Presents var capture: CaptureFeature.State?
-        @Presents var connection: ConnectionFeature.State?
         @Presents var watchRecordings: WatchRecordingsFeature.State?
         var mac: MacConnection?
         var studies: [LocalStudy] = []
@@ -38,10 +37,8 @@ struct LibraryFeature {
         case watchDueUpdated(Bool)
         case failed(String)
         case openCapture
-        case openConnection
         case openWatchRecordings
         case capture(PresentationAction<CaptureFeature.Action>)
-        case connection(PresentationAction<ConnectionFeature.Action>)
         case watchRecordings(PresentationAction<WatchRecordingsFeature.Action>)
         case flush(force: Bool)
         case flushed
@@ -64,7 +61,7 @@ struct LibraryFeature {
         BindingReducer()
         Reduce { state, action in
             switch action {
-            case .binding, .capture(.dismiss), .connection(.dismiss), .watchRecordings(.dismiss):
+            case .binding, .capture(.dismiss), .watchRecordings(.dismiss):
                 return .none
             case .clearError:
                 state.error = nil
@@ -73,10 +70,14 @@ struct LibraryFeature {
                 state.isFlushing = false
                 state.isConnectingAutomatically = false
                 return .merge(
-                    .run { send in
+                    .run { [study] send in
+                        if let existing = try? await study.connection() {
+                            await send(.loadedConnection(existing))
+                        }
                         await send(.reload)
                         await send(.reloadWatchSummary)
                         await send(.connectAutomatically)
+                        await send(.flush(force: true))
                     },
                     .run { [study] send in
                         for await _ in study.watchNetwork() {
@@ -107,7 +108,10 @@ struct LibraryFeature {
                     }
                 )
             case .connectAutomatically:
-                guard state.mac == nil, !state.isConnectingAutomatically else { return .none }
+                let hasUnpaired = state.studies.contains {
+                    $0.commands.contains { $0.errorCode == "unpaired" }
+                }
+                guard (state.mac == nil || hasUnpaired), !state.isConnectingAutomatically else { return .none }
                 state.isConnectingAutomatically = true
                 return .run { [study] send in
                     let mac = try? await study.connect()
@@ -158,9 +162,6 @@ struct LibraryFeature {
             case .openCapture:
                 state.capture = CaptureFeature.State()
                 return .none
-            case .openConnection:
-                state.connection = ConnectionFeature.State(current: state.mac)
-                return .none
             case .openWatchRecordings:
                 state.watchRecordings = WatchRecordingsFeature.State()
                 return .none
@@ -182,11 +183,7 @@ struct LibraryFeature {
                 state.waitForShortcutSave = false
                 state.shortcutResult = error
                 return .none
-            case .connection(.presented(.delegate(.connected(let mac)))):
-                state.connection = nil
-                state.mac = mac
-                return .merge(.send(.reload), .send(.flush(force: true)), .send(.reloadWatchSummary))
-            case .capture, .connection, .watchRecordings:
+            case .capture, .watchRecordings:
                 return .none
             case .flush(let force):
                 guard state.mac != nil, !state.isFlushing,
@@ -239,7 +236,6 @@ struct LibraryFeature {
                 return write { [study] in try await study.cancelRejected(command) }
             case .openSiriStudy(let id):
                 state.capture = nil
-                state.connection = nil
                 state.showDiscarded = false
                 state.pendingNavigation = id
                 return .send(.reload)
@@ -252,7 +248,7 @@ struct LibraryFeature {
                 if state.capture == nil { state.capture = CaptureFeature.State() }
                 if let question = question?.nonBlank { state.capture?.question = question }
                 guard let capture = state.capture, capture.preview != nil, !capture.isRecognizing,
-                      !capture.useVision || capture.text.nonBlank != nil else {
+                      capture.directModelVision || capture.text.nonBlank != nil else {
                     state.shortcutResult = "请在 LingoTrail 里拍照或选图，再选一句英文。"
                     return .none
                 }
@@ -261,7 +257,6 @@ struct LibraryFeature {
             }
         }
         .ifLet(\.$capture, action: \.capture) { CaptureFeature() }
-        .ifLet(\.$connection, action: \.connection) { ConnectionFeature() }
         .ifLet(\.$watchRecordings, action: \.watchRecordings) { WatchRecordingsFeature() }
     }
 

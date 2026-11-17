@@ -7,7 +7,8 @@ import TrailDomain
 struct CaptureFeature {
     @ObservableState
     struct State {
-        @Shared(.appStorage("captureVisionEnabled")) var useVision = true
+        @Shared(.appStorage("directModelVisionEnabled")) var directModelVision = true
+        var useVision: Bool { !directModelVision }
         var cropRect: CGRect?
         var selectedByVision: String?
         var contextFromVision: String?
@@ -26,7 +27,7 @@ struct CaptureFeature {
 
     enum Action: BindableAction {
         case binding(BindingAction<State>)
-        case setVision(Bool)
+        case setDirectModelVision(Bool)
         case load(Data)
         case reset
         case crop(CGRect)
@@ -56,13 +57,14 @@ struct CaptureFeature {
             switch action {
             case .binding, .delegate:
                 return .none
-            case .setVision(let useVision):
-                guard state.useVision != useVision, !state.isSaving else { return .none }
-                state.$useVision.withLock { $0 = useVision }
+            case .setDirectModelVision(let enabled):
+                guard state.directModelVision != enabled, !state.isSaving else { return .none }
+                state.$directModelVision.withLock { $0 = enabled }
                 if state.text == state.selectedByVision { state.text = "" }
                 if state.context == state.contextFromVision { state.context = "" }
                 state.preview = nil
                 state.selection = nil
+                state.message = nil
                 if let data = state.source {
                     let crop = state.cropRect
                     return recognize(&state, data: data, crop: crop)
@@ -90,11 +92,23 @@ struct CaptureFeature {
             case let .recognized(id, image):
                 guard state.requestId == id else { return .none }
                 state.preview = image
-                state.selection = state.useVision ? PhotoSelection(photo: image) : nil
+                state.selection = state.directModelVision ? nil : PhotoSelection(photo: image)
                 state.selectedByVision = nil
                 state.contextFromVision = nil
                 state.isRecognizing = false
-                state.text = image.blocks.map(\.text).joined(separator: "\n")
+                if state.directModelVision {
+                    state.text = ""
+                    return .send(.submit)
+                }
+                let recognizedText = image.blocks.map(\.text).joined(separator: "\n")
+                state.text = recognizedText
+                state.selectedByVision = recognizedText
+                guard recognizedText.nonBlank != nil else {
+                    state.message = image.recognitionFailed
+                        ? "本地识别失败。可手动输入原文，或开启右上角「大模型直接识图」。"
+                        : "没识别到英文。可手动输入原文，或开启右上角「大模型直接识图」。"
+                    return .none
+                }
                 return .send(.submit)
             case let .recognitionFailed(id, error):
                 guard state.requestId == id else { return .none }
@@ -119,17 +133,37 @@ struct CaptureFeature {
             case .submit:
                 guard !state.isSaving, !state.isRecognizing, let image = state.preview else { return .none }
                 let text = state.text.nonBlank ?? ""
-                let engine = text.isEmpty ? "model" : (state.useVision ? "apple_vision" : "none")
-                let context = PhotoContext(photoId: uuid().uuidString.lowercased(), sceneCategory: state.category,
-                                           imageWidth: image.width, imageHeight: image.height, ocrEngine: engine,
-                                           ocrBlocks: image.blocks, selectedBlockIds: state.selection?.selectedBlockIds ?? [])
+                if !state.directModelVision && text.isEmpty {
+                    state.message = "请先输入英文原句，或开启「大模型直接识图」。"
+                    return .none
+                }
+                let engine: String
+                let jpegToUpload: Data?
+                if state.directModelVision {
+                    engine = text.isEmpty ? "model" : "none"
+                    jpegToUpload = image.jpeg
+                } else {
+                    engine = image.blocks.isEmpty ? "none" : "apple_vision"
+                    jpegToUpload = nil
+                }
+                let blocksToSave = state.directModelVision ? [] : image.blocks
+                let selectedIds = state.directModelVision ? [] : (state.selection?.selectedBlockIds ?? [])
+                let context = PhotoContext(
+                    photoId: uuid().uuidString.lowercased(),
+                    sceneCategory: state.category,
+                    imageWidth: image.width,
+                    imageHeight: image.height,
+                    ocrEngine: engine,
+                    ocrBlocks: blocksToSave,
+                    selectedBlockIds: selectedIds
+                )
                 let input = StudyInput(selectedText: text, contextText: state.context.nonBlank, contextPayload: context)
                 let question = state.question.nonBlank
                 state.isSaving = true
                 state.message = nil
                 return .run { [study] send in
                     do {
-                        let eventID = try await study.submit(input, image.jpeg, question)
+                        let eventID = try await study.submit(input, jpegToUpload, question)
                         await send(.delegate(.saved(eventID)))
                     } catch {
                         await send(.submitFailed(shownError(error, fallback: "手机未能保存这次学习，请重试。")))
@@ -148,10 +182,10 @@ struct CaptureFeature {
         state.requestId = id
         state.isRecognizing = true
         state.message = nil
-        let useVision = state.useVision
+        let runLocalVision = !state.directModelVision
         return .run { [photo] send in
             do {
-                let image = try await photo.prepare(data, crop, useVision)
+                let image = try await photo.prepare(data, crop, runLocalVision)
                 await send(.recognized(id, image))
             } catch is CancellationError {
                 return
