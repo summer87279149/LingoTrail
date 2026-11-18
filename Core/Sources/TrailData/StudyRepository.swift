@@ -771,7 +771,7 @@ actor StudyRepository {
     func localAudioRecords() throws -> [LocalAudioRecord] {
         try db.read("""
             SELECT file_id, byte_count, created_at_ms, relative_path, state, metadata_json
-            FROM intake_files WHERE kind = 'audio' ORDER BY created_at_ms DESC LIMIT 100
+            FROM intake_files WHERE kind = 'audio' ORDER BY created_at_ms DESC LIMIT 500
             """) { row in
             let id = try row.required(row.text(0))
             let bytes = Int(row.integer(1) ?? 0)
@@ -884,6 +884,38 @@ actor StudyRepository {
         }
     }
 
+    func cachedVocabulary() throws -> [WatchVocabularyEntry] {
+        try db.read("""
+            SELECT id, term, note, created_at_ms, updated_at_ms
+            FROM watch_vocabulary_cache
+            ORDER BY updated_at_ms DESC, term ASC
+            LIMIT 500
+            """) { row in
+            WatchVocabularyEntry(
+                id: try row.required(row.text(0)),
+                term: try row.required(row.text(1)),
+                note: row.text(2)?.nonBlank,
+                createdAtMs: row.integer(3) ?? 0,
+                updatedAtMs: row.integer(4) ?? 0
+            )
+        }
+    }
+
+    func replaceCachedVocabulary(_ entries: [WatchVocabularyEntry]) throws {
+        try db.transaction {
+            try db.execute("DELETE FROM watch_vocabulary_cache")
+            for item in entries {
+                try db.execute("""
+                    INSERT INTO watch_vocabulary_cache (id, term, note, created_at_ms, updated_at_ms)
+                    VALUES (?, ?, ?, ?, ?)
+                    """, [
+                        .text(item.id), .text(item.term), SQLValue(item.note?.nonBlank),
+                        .integer(item.createdAtMs), .integer(item.updatedAtMs)
+                    ])
+            }
+        }
+    }
+
     private static let commandColumns = """
         o.command_id, o.event_id, o.local_sequence, o.draft_json, o.initial_revision,
         o.request_body, o.state, o.attempt, o.next_attempt_at_ms, o.last_error, o.error_code
@@ -938,6 +970,13 @@ actor StudyRepository {
             error_code TEXT,
             state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'acknowledged')),
             created_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS watch_vocabulary_cache (
+            id TEXT PRIMARY KEY,
+            term TEXT NOT NULL,
+            note TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
         );
         """
 }

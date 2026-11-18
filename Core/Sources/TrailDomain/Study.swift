@@ -60,9 +60,13 @@ package struct WatchRecordingItem: Codable, Identifiable, Equatable, Sendable {
         segmentEndMs: Int64,
         bookmarksMs: [Int64],
         localPendingUpload: Bool,
+        hasLocalFileOnMac: Bool = false,
         macState: String?,
         transcriptionState: String?,
+        translationState: String? = nil,
         latestTranscriptVersion: Int?,
+        previewText: String? = nil,
+        previewEnglish: String? = nil,
         error: String?
     ) {
         self.fileId = fileId
@@ -73,9 +77,13 @@ package struct WatchRecordingItem: Codable, Identifiable, Equatable, Sendable {
         self.segmentEndMs = segmentEndMs
         self.bookmarksMs = bookmarksMs
         self.localPendingUpload = localPendingUpload
+        self.hasLocalFileOnMac = hasLocalFileOnMac
         self.macState = macState
         self.transcriptionState = transcriptionState
+        self.translationState = translationState
         self.latestTranscriptVersion = latestTranscriptVersion
+        self.previewText = previewText
+        self.previewEnglish = previewEnglish
         self.error = error
     }
 
@@ -87,9 +95,13 @@ package struct WatchRecordingItem: Codable, Identifiable, Equatable, Sendable {
     package let segmentEndMs: Int64
     package let bookmarksMs: [Int64]
     package let localPendingUpload: Bool
+    package let hasLocalFileOnMac: Bool
     package let macState: String?
     package let transcriptionState: String?
+    package let translationState: String?
     package let latestTranscriptVersion: Int?
+    package let previewText: String?
+    package let previewEnglish: String?
     package let error: String?
     package var id: String { fileId }
 
@@ -105,6 +117,8 @@ package struct WatchTranscriptUnit: Codable, Identifiable, Equatable, Sendable {
         startMs: Int64,
         endMs: Int64,
         text: String,
+        rawAsrText: String? = nil,
+        idiomaticEnglish: String? = nil,
         speakerLabel: String?,
         engineScore: Double?,
         nearBookmark: Bool
@@ -114,6 +128,8 @@ package struct WatchTranscriptUnit: Codable, Identifiable, Equatable, Sendable {
         self.startMs = startMs
         self.endMs = endMs
         self.text = text
+        self.rawAsrText = rawAsrText
+        self.idiomaticEnglish = idiomaticEnglish
         self.speakerLabel = speakerLabel
         self.engineScore = engineScore
         self.nearBookmark = nearBookmark
@@ -124,6 +140,8 @@ package struct WatchTranscriptUnit: Codable, Identifiable, Equatable, Sendable {
     package let startMs: Int64
     package let endMs: Int64
     package let text: String
+    package let rawAsrText: String?
+    package let idiomaticEnglish: String?
     package let speakerLabel: String?
     package let engineScore: Double?
     package let nearBookmark: Bool
@@ -140,6 +158,9 @@ package struct WatchTranscriptDocument: Codable, Equatable, Sendable {
         bookmarksMs: [Int64],
         asrEngine: String,
         asrVersion: String,
+        translationState: String? = nil,
+        translationModel: String? = nil,
+        translationError: String? = nil,
         units: [WatchTranscriptUnit]
     ) {
         self.fileId = fileId
@@ -150,6 +171,9 @@ package struct WatchTranscriptDocument: Codable, Equatable, Sendable {
         self.bookmarksMs = bookmarksMs
         self.asrEngine = asrEngine
         self.asrVersion = asrVersion
+        self.translationState = translationState
+        self.translationModel = translationModel
+        self.translationError = translationError
         self.units = units
     }
 
@@ -161,7 +185,51 @@ package struct WatchTranscriptDocument: Codable, Equatable, Sendable {
     package let bookmarksMs: [Int64]
     package let asrEngine: String
     package let asrVersion: String
+    package let translationState: String?
+    package let translationModel: String?
+    package let translationError: String?
     package let units: [WatchTranscriptUnit]
+}
+
+package struct WatchVocabularyEntry: Codable, Identifiable, Equatable, Sendable {
+    package init(
+        id: String,
+        term: String,
+        note: String?,
+        createdAtMs: Int64,
+        updatedAtMs: Int64
+    ) {
+        self.id = id
+        self.term = term
+        self.note = note
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+
+    package let id: String
+    package let term: String
+    package let note: String?
+    package let createdAtMs: Int64
+    package let updatedAtMs: Int64
+}
+
+package struct WatchVocabularyUpsertDraft: Equatable, Sendable {
+    package init(
+        term: String? = nil,
+        note: String? = nil,
+        rawText: String? = nil,
+        replaceAll: Bool = false
+    ) {
+        self.term = term
+        self.note = note
+        self.rawText = rawText
+        self.replaceAll = replaceAll
+    }
+
+    package let term: String?
+    package let note: String?
+    package let rawText: String?
+    package let replaceAll: Bool
 }
 
 package struct WatchSelectionDraft: Equatable, Sendable {
@@ -599,4 +667,12 @@ package func nowInMilliseconds() -> Int64 { Int64((Date().timeIntervalSince1970 
 extension String {
     package var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
     package var nonBlank: String? { trimmed.isEmpty ? nil : trimmed }
+    package var containsCJKCharacters: Bool {
+        unicodeScalars.contains { s in
+            (0x4E00...0x9FFF).contains(s.value)
+                || (0x3400...0x4DBF).contains(s.value)
+                || (0x3040...0x30FF).contains(s.value)
+                || (0xAC00...0xD7AF).contains(s.value)
+        }
+    }
 }

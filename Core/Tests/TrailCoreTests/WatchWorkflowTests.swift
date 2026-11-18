@@ -357,4 +357,171 @@ struct WatchWorkflowTests {
         #expect(retriedID.value == failedFileID)
         #expect(store.state.recordings.first?.transcriptionState == "running")
     }
+
+    @MainActor
+    @Test("WatchRecordingsFeature manages daily vocabulary, polls running contextual translation, and submits two-line Chinese + idiomatic English dialogue")
+    func bilingualFamilyDialogueVocabularyAndRetranslation() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appending(path: "lingotrail-vocab-cache-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let repo = try StudyRepository(directory: tempDir)
+        let cachedSample = [
+            WatchVocabularyEntry(id: "v-1", term: "兜兜", note: "宝宝小名，英文写 Doudou", createdAtMs: 1000, updatedAtMs: 2000)
+        ]
+        try await repo.replaceCachedVocabulary(cachedSample)
+        let loadedFromCache = try await repo.cachedVocabulary()
+        #expect(loadedFromCache == cachedSample)
+
+        let fileID = "33333333-4444-4555-8666-777777777777"
+        let runningDoc = WatchTranscriptDocument(
+            fileId: fileID,
+            transcriptVersion: 1,
+            recordingSessionId: "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+            segmentStartMs: 0,
+            segmentEndMs: 10_000,
+            bookmarksMs: [],
+            asrEngine: "whisper.cpp",
+            asrVersion: "ggml-model-whisper-turbo.bin",
+            translationState: "running",
+            units: [
+                WatchTranscriptUnit(
+                    unitId: "v1-u0",
+                    index: 0,
+                    startMs: 0,
+                    endMs: 3000,
+                    text: "豆豆怎么又哭了？刚不是喂过了吗？",
+                    speakerLabel: nil,
+                    engineScore: nil,
+                    nearBookmark: false
+                ),
+                WatchTranscriptUnit(
+                    unitId: "v1-u1",
+                    index: 1,
+                    startMs: 3200,
+                    endMs: 6800,
+                    text: "可能还没拍出来，那你轻点，别把他弄吐了。",
+                    speakerLabel: nil,
+                    engineScore: nil,
+                    nearBookmark: false
+                ),
+            ]
+        )
+        let translatedDoc = WatchTranscriptDocument(
+            fileId: fileID,
+            transcriptVersion: 1,
+            recordingSessionId: "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+            segmentStartMs: 0,
+            segmentEndMs: 10_000,
+            bookmarksMs: [],
+            asrEngine: "whisper.cpp",
+            asrVersion: "ggml-model-whisper-turbo.bin",
+            translationState: "completed",
+            translationModel: "chatgpt-web",
+            units: [
+                WatchTranscriptUnit(
+                    unitId: "v1-u0",
+                    index: 0,
+                    startMs: 0,
+                    endMs: 3000,
+                    text: "兜兜怎么又哭了？刚不是喂过了吗？",
+                    rawAsrText: "豆豆怎么又哭了？刚不是喂过了吗？",
+                    idiomaticEnglish: "Why's Doudou crying again? Didn't we just feed him?",
+                    speakerLabel: nil,
+                    engineScore: nil,
+                    nearBookmark: false
+                ),
+                WatchTranscriptUnit(
+                    unitId: "v1-u1",
+                    index: 1,
+                    startMs: 3200,
+                    endMs: 6800,
+                    text: "可能还没拍出来，那你轻点，别把他弄吐了。",
+                    rawAsrText: nil,
+                    idiomaticEnglish: "He probably still has a burp stuck. Easy though—don't make him spit up.",
+                    speakerLabel: nil,
+                    engineScore: nil,
+                    nearBookmark: false
+                ),
+            ]
+        )
+
+        let docPhase = LockIsolated<Int>(0)
+        let savedVocabDrafts = LockIsolated<[WatchVocabularyUpsertDraft]>([])
+        let retranslatedFileID = LockIsolated<String?>(nil)
+        let submittedDraft = LockIsolated<WatchSelectionDraft?>(nil)
+
+        var initial = WatchRecordingsFeature.State()
+        initial.isLoading = false
+
+        let store = Store(initialState: initial) {
+            WatchRecordingsFeature()
+        } withDependencies: {
+            $0.study = StudyClient(
+                list: { [] },
+                submit: { _, _, _ in "" },
+                enqueue: { _, _, _ in },
+                supplyOriginal: { _, _ in },
+                flush: { _ in },
+                refresh: { _ in },
+                observe: { _, _ in },
+                resolveConflict: { _, _, _, _ in },
+                cancelRejected: { _ in },
+                connection: { MacConnection(address: "http://macmini.sgponte:8792") },
+                connect: { MacConnection(address: "http://macmini.sgponte:8792") },
+                watchNetwork: { AsyncStream { $0.finish() } },
+                watchAudioEvents: { AsyncStream { $0.finish() } },
+                watchRecordings: { [] },
+                watchTranscript: { _ in
+                    docPhase.value == 0 ? runningDoc : translatedDoc
+                },
+                selectWatchTranscript: { draft in
+                    submittedDraft.setValue(draft)
+                    return "evt-family-1"
+                },
+                retranslateWatchTranscript: { id in
+                    retranslatedFileID.setValue(id)
+                    docPhase.setValue(1)
+                },
+                watchVocabulary: { cachedSample },
+                saveWatchVocabulary: { draft in
+                    savedVocabDrafts.withValue { $0.append(draft) }
+                    return cachedSample + [
+                        WatchVocabularyEntry(id: "v-2", term: "拍嗝", note: "给宝宝拍嗝", createdAtMs: 3000, updatedAtMs: 3000)
+                    ]
+                },
+                deleteWatchVocabulary: { _ in cachedSample }
+            )
+        }
+
+        // 1. Open recording while translation is still running -> Chinese utterance auto-selects `.expression` mode!
+        await store.send(.selectRecording(fileID)).finish()
+        #expect(store.state.isTranslationRunning == true)
+        #expect(store.state.mode == .expression)
+
+        // Select unit 1 before contextual translation finishes
+        await store.send(.tapUnit(1)).finish()
+        #expect(store.state.selectedStartIndex == 1)
+
+        // 2. Upload vocabulary from imported `.txt` file content
+        await store.send(.openVocabulary).finish()
+        #expect(store.state.vocabulary.count == 1)
+        await store.send(.importVocabularyFileText("拍嗝：给宝宝拍嗝\n安抚奶嘴")).finish()
+        #expect(store.state.vocabulary.count == 2)
+        #expect(savedVocabDrafts.value.count == 1)
+        await store.send(.closeVocabulary).finish()
+
+        // 3. Trigger retranslation -> preserves unit 1 selection and populates two-line idiomatic English!
+        await store.send(.retranslateCurrentTranscript).finish()
+        #expect(retranslatedFileID.value == fileID)
+        #expect(store.state.isTranslationRunning == false)
+        #expect(store.state.selectedStartIndex == 1)
+        #expect(store.state.mergedIdiomaticEnglish == "He probably still has a burp stuck. Easy though—don't make him spit up.")
+
+        // 4. Submit selection -> sends BOTH Chinese source AND idiomatic spoken English into main library!
+        await store.send(.submitSelection).finish()
+        let sent = try #require(submittedDraft.value)
+        #expect(sent.mode == .expression)
+        #expect(sent.selectedText.contains("可能还没拍出来"))
+        #expect(sent.selectedText.contains("He probably still has a burp stuck."))
+        #expect(sent.contextText?.contains("Why's Doudou crying again?") == true)
+    }
 }

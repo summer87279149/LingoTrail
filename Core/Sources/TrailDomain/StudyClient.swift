@@ -19,6 +19,10 @@ package struct StudyClient: Sendable {
     package var selectWatchTranscript: @Sendable (WatchSelectionDraft) async throws -> String
     package var hasDueWatchWork: @Sendable () async throws -> Bool
     package var retryWatchTranscription: @Sendable (String) async throws -> Void
+    package var retranslateWatchTranscript: @Sendable (String) async throws -> Void
+    package var watchVocabulary: @Sendable () async throws -> [WatchVocabularyEntry]
+    package var saveWatchVocabulary: @Sendable (WatchVocabularyUpsertDraft) async throws -> [WatchVocabularyEntry]
+    package var deleteWatchVocabulary: @Sendable (String) async throws -> [WatchVocabularyEntry]
 
     package init(
         list: @escaping @Sendable () async throws -> [LocalStudy],
@@ -38,7 +42,11 @@ package struct StudyClient: Sendable {
         watchTranscript: @escaping @Sendable (String) async throws -> WatchTranscriptDocument,
         selectWatchTranscript: @escaping @Sendable (WatchSelectionDraft) async throws -> String,
         hasDueWatchWork: @escaping @Sendable () async throws -> Bool = { false },
-        retryWatchTranscription: @escaping @Sendable (String) async throws -> Void = { _ in }
+        retryWatchTranscription: @escaping @Sendable (String) async throws -> Void = { _ in },
+        retranslateWatchTranscript: @escaping @Sendable (String) async throws -> Void = { _ in },
+        watchVocabulary: @escaping @Sendable () async throws -> [WatchVocabularyEntry] = { [] },
+        saveWatchVocabulary: @escaping @Sendable (WatchVocabularyUpsertDraft) async throws -> [WatchVocabularyEntry] = { _ in [] },
+        deleteWatchVocabulary: @escaping @Sendable (String) async throws -> [WatchVocabularyEntry] = { _ in [] }
     ) {
         self.list = list
         self.submit = submit
@@ -58,6 +66,10 @@ package struct StudyClient: Sendable {
         self.selectWatchTranscript = selectWatchTranscript
         self.hasDueWatchWork = hasDueWatchWork
         self.retryWatchTranscription = retryWatchTranscription
+        self.retranslateWatchTranscript = retranslateWatchTranscript
+        self.watchVocabulary = watchVocabulary
+        self.saveWatchVocabulary = saveWatchVocabulary
+        self.deleteWatchVocabulary = deleteWatchVocabulary
     }
 }
 

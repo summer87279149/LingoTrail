@@ -13,6 +13,9 @@ struct APIError: LocalizedError {
         case (409, _): "Mac 上的记录状态已变。请核对后再操作。"
         case (_, "photo_text_unavailable"): "这台 Mac 暂时不支持模型读图。可以手动补一句原文。"
         case (_, "photo_text_failed"): "模型没能读出可保存的原文。可以手动补一句原文再试。"
+        case (_, "vocabulary_limit_exceeded"): "日常词汇最多保存 500 条，请先清理部分旧词。"
+        case (_, "vocabulary_term_too_long"): "单个日常词汇不能超过 128 字节。"
+        case (_, "vocabulary_note_too_long"): "单条词表说明不能超过 512 字节。"
         case (413, _): "内容超过 Mac 接受的大小。"
         case (422, _): "Mac 无法接受这次修改。"
         default: "Mac 暂时无法处理请求。"
@@ -114,8 +117,15 @@ final class MacAPI: Sendable {
         let byteCount: Int
         let state: String
         let hasLocalFile: Bool
+        let sessionId: String?
+        let segmentStartMs: Int64?
+        let segmentEndMs: Int64?
+        let bookmarksMs: [Int64]?
         let latestTranscriptVersion: Int?
         let transcriptionState: String?
+        let translationState: String?
+        let previewText: String?
+        let previewEnglish: String?
         let createdAtMs: Int64
         let processedAtMs: Int64?
         let error: String?
@@ -171,6 +181,44 @@ final class MacAPI: Sendable {
 
     func retryAudioTranscription(_ fileId: String) async throws -> RemoteIntakeStatus {
         try await result(RemoteIntakeStatus.self, for: request("v1/intake/" + fileId + "/retry", method: "POST", body: Data("{}".utf8)))
+    }
+
+    func retranslateAudioTranscript(_ fileId: String) async throws -> RemoteIntakeStatus {
+        try await result(RemoteIntakeStatus.self, for: request("v1/intake/" + fileId + "/retranslate", method: "POST", body: Data("{}".utf8)))
+    }
+
+    private struct VocabularyEnvelope: Decodable {
+        let entries: [WatchVocabularyEntry]
+    }
+
+    func vocabulary() async throws -> [WatchVocabularyEntry] {
+        try await result(VocabularyEnvelope.self, for: request("v1/vocabulary")).entries
+    }
+
+    func upsertVocabulary(_ draft: WatchVocabularyUpsertDraft) async throws -> [WatchVocabularyEntry] {
+        struct DraftItem: Encodable {
+            let term: String
+            let note: String?
+        }
+        struct RequestBody: Encodable {
+            let entries: [DraftItem]?
+            let rawText: String?
+            let replaceAll: Bool
+        }
+        let items: [DraftItem]? = draft.term?.nonBlank.map { [DraftItem(term: $0, note: draft.note)] }
+        let body = try APIJSON.encode(RequestBody(
+            entries: items,
+            rawText: draft.rawText?.nonBlank,
+            replaceAll: draft.replaceAll
+        ))
+        return try await result(
+            VocabularyEnvelope.self,
+            for: request("v1/vocabulary", method: "POST", body: body)
+        ).entries
+    }
+
+    func deleteVocabulary(_ id: String) async throws -> [WatchVocabularyEntry] {
+        try await result(VocabularyEnvelope.self, for: request("v1/vocabulary/" + id, method: "DELETE")).entries
     }
 
     func selectTranscript(_ pending: StudyRepository.PendingWatchSelection) async throws -> SelectionReceipt {

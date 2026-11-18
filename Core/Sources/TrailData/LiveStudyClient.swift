@@ -111,7 +111,11 @@ package enum LiveStudyClient {
             watchTranscript: { try await service.watchTranscript($0) },
             selectWatchTranscript: { try await service.selectWatchTranscript($0) },
             hasDueWatchWork: { (try? await service.storage().hasPendingWatchWork()) == true },
-            retryWatchTranscription: { try await service.retryWatchTranscription($0) }
+            retryWatchTranscription: { try await service.retryWatchTranscription($0) },
+            retranslateWatchTranscript: { try await service.retranslateWatchTranscript($0) },
+            watchVocabulary: { try await service.watchVocabulary() },
+            saveWatchVocabulary: { try await service.saveWatchVocabulary($0) },
+            deleteWatchVocabulary: { try await service.deleteWatchVocabulary($0) }
         )
     }
 
@@ -199,16 +203,20 @@ private actor Service {
             let loc = refreshedLocalByID[remote.fileId] ?? localByID[remote.fileId]
             merged.append(WatchRecordingItem(
                 fileId: remote.fileId,
-                sessionId: loc?.sessionId,
+                sessionId: remote.sessionId ?? loc?.sessionId,
                 byteCount: remote.byteCount,
                 createdAtMs: remote.createdAtMs,
-                segmentStartMs: loc?.segmentStartMs ?? 0,
-                segmentEndMs: loc?.segmentEndMs ?? 0,
-                bookmarksMs: loc?.bookmarksMs ?? [],
+                segmentStartMs: remote.segmentStartMs ?? loc?.segmentStartMs ?? 0,
+                segmentEndMs: remote.segmentEndMs ?? loc?.segmentEndMs ?? 0,
+                bookmarksMs: remote.bookmarksMs ?? loc?.bookmarksMs ?? [],
                 localPendingUpload: false,
+                hasLocalFileOnMac: remote.hasLocalFile,
                 macState: remote.state,
                 transcriptionState: remote.transcriptionState,
+                translationState: remote.translationState,
                 latestTranscriptVersion: remote.latestTranscriptVersion,
+                previewText: remote.previewText,
+                previewEnglish: remote.previewEnglish,
                 error: remote.error
             ))
         }
@@ -254,6 +262,52 @@ private actor Service {
             throw TrailError.message(Self.connectionError(err))
         }
         _ = try await api.retryAudioTranscription(fileId)
+    }
+
+    func retranslateWatchTranscript(_ fileId: String) async throws {
+        let api: MacAPI
+        do {
+            api = try await ensureConnectedAPI()
+        } catch let err as URLError {
+            throw TrailError.message(Self.connectionError(err))
+        }
+        _ = try await api.retranslateAudioTranscript(fileId)
+    }
+
+    func watchVocabulary() async throws -> [WatchVocabularyEntry] {
+        let store = try storage()
+        if let api = try? await ensureConnectedAPI(),
+           let remote = try? await api.vocabulary() {
+            try? await store.replaceCachedVocabulary(remote)
+            return remote
+        }
+        return try await store.cachedVocabulary()
+    }
+
+    func saveWatchVocabulary(_ draft: WatchVocabularyUpsertDraft) async throws -> [WatchVocabularyEntry] {
+        let store = try storage()
+        let api: MacAPI
+        do {
+            api = try await ensureConnectedAPI()
+        } catch let err as URLError {
+            throw TrailError.message(Self.connectionError(err))
+        }
+        let updated = try await api.upsertVocabulary(draft)
+        try? await store.replaceCachedVocabulary(updated)
+        return updated
+    }
+
+    func deleteWatchVocabulary(_ id: String) async throws -> [WatchVocabularyEntry] {
+        let store = try storage()
+        let api: MacAPI
+        do {
+            api = try await ensureConnectedAPI()
+        } catch let err as URLError {
+            throw TrailError.message(Self.connectionError(err))
+        }
+        let updated = try await api.deleteVocabulary(id)
+        try? await store.replaceCachedVocabulary(updated)
+        return updated
     }
 
     func selectWatchTranscript(_ draft: WatchSelectionDraft) async throws -> String {

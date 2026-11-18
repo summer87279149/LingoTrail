@@ -7,13 +7,21 @@ struct WatchRecordingsFeature {
     @ObservableState
     struct State: Equatable {
         var recordings: [WatchRecordingItem] = []
+        var vocabulary: [WatchVocabularyEntry] = []
         var isLoading = true
         var isLoadingTranscript = false
+        var isRetranslating = false
         var isSubmitting = false
+        var isVocabularyPresented = false
+        var isSavingVocabulary = false
+        var newVocabTerm: String = ""
+        var newVocabNote: String = ""
+        var bulkVocabText: String = ""
         var activeTranscript: WatchTranscriptDocument?
         var selectedStartIndex: Int?
         var selectedEndIndex: Int?
         var mode: StudyMode = .comprehension
+        var hasManuallyChosenMode = false
         var question: String = ""
         var error: String?
 
@@ -38,6 +46,21 @@ struct WatchRecordingsFeature {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
+        var mergedIdiomaticEnglish: String? {
+            let parts = selectedUnits
+                .compactMap { $0.idiomaticEnglish?.nonBlank }
+            guard !parts.isEmpty else { return nil }
+            return parts.joined(separator: " ")
+        }
+
+        var draftSelectedTextForSubmission: String {
+            let source = mergedSelectedText
+            if source.containsCJKCharacters, let eng = mergedIdiomaticEnglish {
+                return "\(source)\n\(eng)"
+            }
+            return source
+        }
+
         var surroundingContextText: String? {
             guard let doc = activeTranscript,
                   let start = selectedStartIndex,
@@ -45,10 +68,25 @@ struct WatchRecordingsFeature {
                   start >= 0, end >= start, end < doc.units.count else {
                 return nil
             }
-            let ctxStart = max(0, start - 1)
-            let ctxEnd = min(doc.units.count - 1, end + 1)
+            let ctxStart = max(0, start - 2)
+            let ctxEnd = min(doc.units.count - 1, end + 2)
             guard ctxStart < start || ctxEnd > end else { return nil }
-            return doc.units[ctxStart...ctxEnd].map(\.text).joined(separator: "\n")
+            return doc.units[ctxStart...ctxEnd].map { u in
+                if let eng = u.idiomaticEnglish?.nonBlank, eng != u.text {
+                    return "\(u.text) / \(eng)"
+                }
+                return u.text
+            }.joined(separator: "\n")
+        }
+
+        var activeRecordingItem: WatchRecordingItem? {
+            guard let fid = activeTranscript?.fileId else { return nil }
+            return recordings.first { $0.fileId == fid }
+        }
+
+        var isTranslationRunning: Bool {
+            guard let doc = activeTranscript, !doc.units.isEmpty else { return false }
+            return doc.translationState == "running" || doc.translationState == nil
         }
 
         var canMergePrevious: Bool {
@@ -60,17 +98,32 @@ struct WatchRecordingsFeature {
             guard let doc = activeTranscript, let end = selectedEndIndex else { return false }
             return end + 1 < doc.units.count
         }
+
+        mutating func applySuggestedModeIfNeeded() {
+            guard !hasManuallyChosenMode else { return }
+            mode = mergedSelectedText.containsCJKCharacters ? .expression : .comprehension
+        }
     }
 
     enum Action: BindableAction {
         case binding(BindingAction<State>)
         case task
         case refresh
+        case pollActiveTranscriptIfNeeded
         case loadedRecordings([WatchRecordingItem])
+        case loadedVocabulary([WatchVocabularyEntry])
+        case openVocabulary
+        case closeVocabulary
+        case addSingleVocabulary
+        case uploadBulkVocabulary
+        case importVocabularyFileText(String)
+        case savedVocabulary([WatchVocabularyEntry])
+        case deleteVocabulary(String)
         case selectRecording(String)
         case retryTranscription(String)
+        case retranslateCurrentTranscript
         case closeTranscript
-        case loadedTranscript(WatchTranscriptDocument)
+        case loadedTranscript(WatchTranscriptDocument, preserveSelection: Bool)
         case tapUnit(Int)
         case mergePrevious
         case mergeNext
@@ -104,6 +157,11 @@ struct WatchRecordingsFeature {
                 return .merge(
                     .send(.refresh),
                     .run { [study] send in
+                        if let vocab = try? await study.watchVocabulary() {
+                            await send(.loadedVocabulary(vocab))
+                        }
+                    },
+                    .run { [study] send in
                         for await _ in study.watchAudioEvents() {
                             await send(.refresh)
                         }
@@ -111,6 +169,7 @@ struct WatchRecordingsFeature {
                     .run { [clock] send in
                         for await _ in clock.timer(interval: .seconds(3)) {
                             await send(.refresh)
+                            await send(.pollActiveTranscriptIfNeeded)
                         }
                     }
                 )
@@ -126,10 +185,111 @@ struct WatchRecordingsFeature {
                     }
                 }
 
+            case .pollActiveTranscriptIfNeeded:
+                guard let doc = state.activeTranscript,
+                      !doc.units.isEmpty,
+                      (doc.translationState == "running" || doc.translationState == nil || state.isRetranslating) else {
+                    return .none
+                }
+                let fileId = doc.fileId
+                return .run { [study] send in
+                    if let updated = try? await study.watchTranscript(fileId) {
+                        await send(.loadedTranscript(updated, preserveSelection: true))
+                    }
+                }
+
             case .loadedRecordings(let items):
                 state.recordings = items
                 state.isLoading = false
                 return .none
+
+            case .loadedVocabulary(let entries):
+                state.vocabulary = entries
+                return .none
+
+            case .openVocabulary:
+                state.isVocabularyPresented = true
+                return .run { [study] send in
+                    if let entries = try? await study.watchVocabulary() {
+                        await send(.loadedVocabulary(entries))
+                    }
+                }
+
+            case .closeVocabulary:
+                state.isVocabularyPresented = false
+                return .none
+
+            case .addSingleVocabulary:
+                guard !state.isSavingVocabulary,
+                      let term = state.newVocabTerm.nonBlank else {
+                    state.error = "请先输入一个日常词汇或称呼。"
+                    return .none
+                }
+                state.isSavingVocabulary = true
+                let draft = WatchVocabularyUpsertDraft(
+                    term: term,
+                    note: state.newVocabNote.nonBlank
+                )
+                return .run { [study] send in
+                    do {
+                        let updated = try await study.saveWatchVocabulary(draft)
+                        await send(.savedVocabulary(updated))
+                    } catch {
+                        await send(.failed(shownError(error, fallback: "未能保存这条日常词汇。")))
+                    }
+                }
+
+            case .uploadBulkVocabulary:
+                guard !state.isSavingVocabulary,
+                      let raw = state.bulkVocabText.nonBlank else {
+                    state.error = "请先粘贴至少一行日常词汇。"
+                    return .none
+                }
+                state.isSavingVocabulary = true
+                let draft = WatchVocabularyUpsertDraft(rawText: raw)
+                return .run { [study] send in
+                    do {
+                        let updated = try await study.saveWatchVocabulary(draft)
+                        await send(.savedVocabulary(updated))
+                    } catch {
+                        await send(.failed(shownError(error, fallback: "未能上传这批日常词汇。")))
+                    }
+                }
+
+            case .importVocabularyFileText(let text):
+                guard !state.isSavingVocabulary,
+                      let raw = text.nonBlank else {
+                    state.error = "所选文件中没有可读取的日常词汇。"
+                    return .none
+                }
+                state.isSavingVocabulary = true
+                let draft = WatchVocabularyUpsertDraft(rawText: raw)
+                return .run { [study] send in
+                    do {
+                        let updated = try await study.saveWatchVocabulary(draft)
+                        await send(.savedVocabulary(updated))
+                    } catch {
+                        await send(.failed(shownError(error, fallback: "未能导入词表文件。")))
+                    }
+                }
+
+            case .savedVocabulary(let updated):
+                state.isSavingVocabulary = false
+                state.vocabulary = updated
+                state.newVocabTerm = ""
+                state.newVocabNote = ""
+                state.bulkVocabText = ""
+                return .none
+
+            case .deleteVocabulary(let id):
+                return .run { [study] send in
+                    do {
+                        let updated = try await study.deleteWatchVocabulary(id)
+                        await send(.loadedVocabulary(updated))
+                    } catch {
+                        await send(.failed(shownError(error, fallback: "未能删除该词条。")))
+                    }
+                }
 
             case .selectRecording(let fileId):
                 state.isLoadingTranscript = true
@@ -137,15 +297,19 @@ struct WatchRecordingsFeature {
                 return .run { [study] send in
                     do {
                         let doc = try await study.watchTranscript(fileId)
-                        await send(.loadedTranscript(doc))
+                        await send(.loadedTranscript(doc, preserveSelection: false))
                     } catch {
-                        await send(.failed(shownError(error, fallback: "暂时无法打开这段转写结果。")))
+                        await send(.failed(shownError(error, fallback: "暂时无法打开这段日常对话。")))
                     }
                 }
 
             case .retryTranscription(let fileId):
                 state.isLoading = true
                 state.error = nil
+                let shouldCloseActive = (state.activeTranscript?.fileId == fileId)
+                if shouldCloseActive {
+                    state.activeTranscript = nil
+                }
                 return .run { [study] send in
                     do {
                         try await study.retryWatchTranscription(fileId)
@@ -155,18 +319,47 @@ struct WatchRecordingsFeature {
                     }
                 }
 
+            case .retranslateCurrentTranscript:
+                guard !state.isRetranslating, let fileId = state.activeTranscript?.fileId else {
+                    return .none
+                }
+                state.isRetranslating = true
+                state.error = nil
+                return .run { [study] send in
+                    do {
+                        try await study.retranslateWatchTranscript(fileId)
+                        if let doc = try? await study.watchTranscript(fileId) {
+                            await send(.loadedTranscript(doc, preserveSelection: true))
+                        }
+                    } catch {
+                        await send(.failed(shownError(error, fallback: "暂时无法重新生成地道生活英语。")))
+                    }
+                }
+
             case .closeTranscript:
                 state.activeTranscript = nil
                 state.selectedStartIndex = nil
                 state.selectedEndIndex = nil
+                state.isRetranslating = false
+                state.hasManuallyChosenMode = false
                 state.question = ""
                 state.mode = .comprehension
                 return .none
 
-            case .loadedTranscript(let doc):
+            case let .loadedTranscript(doc, preserveSelection):
                 state.isLoadingTranscript = false
+                if doc.translationState == "completed" || doc.translationState == "failed" || doc.translationState == "skipped" {
+                    state.isRetranslating = false
+                }
                 state.activeTranscript = doc
-                state.mode = .comprehension
+                if preserveSelection,
+                   let s = state.selectedStartIndex,
+                   let e = state.selectedEndIndex,
+                   s >= 0, e >= s, e < doc.units.count {
+                    state.applySuggestedModeIfNeeded()
+                    return .none
+                }
+                state.hasManuallyChosenMode = false
                 state.question = ""
                 if let firstBookmarked = doc.units.first(where: \.nearBookmark) {
                     state.selectedStartIndex = firstBookmarked.index
@@ -178,30 +371,22 @@ struct WatchRecordingsFeature {
                     state.selectedStartIndex = nil
                     state.selectedEndIndex = nil
                 }
+                state.applySuggestedModeIfNeeded()
                 return .none
 
             case .tapUnit(let index):
                 guard let doc = state.activeTranscript, index >= 0, index < doc.units.count else {
                     return .none
                 }
-                if let start = state.selectedStartIndex, let end = state.selectedEndIndex {
-                    if index == start - 1 {
-                        state.selectedStartIndex = index
-                    } else if index == end + 1 {
-                        state.selectedEndIndex = index
-                    } else {
-                        state.selectedStartIndex = index
-                        state.selectedEndIndex = index
-                    }
-                } else {
-                    state.selectedStartIndex = index
-                    state.selectedEndIndex = index
-                }
+                state.selectedStartIndex = index
+                state.selectedEndIndex = index
+                state.applySuggestedModeIfNeeded()
                 return .none
 
             case .mergePrevious:
                 guard let start = state.selectedStartIndex, start > 0 else { return .none }
                 state.selectedStartIndex = start - 1
+                state.applySuggestedModeIfNeeded()
                 return .none
 
             case .mergeNext:
@@ -209,15 +394,18 @@ struct WatchRecordingsFeature {
                       let end = state.selectedEndIndex,
                       end + 1 < doc.units.count else { return .none }
                 state.selectedEndIndex = end + 1
+                state.applySuggestedModeIfNeeded()
                 return .none
 
             case .resetSingleUnit:
                 if let start = state.selectedStartIndex {
                     state.selectedEndIndex = start
+                    state.applySuggestedModeIfNeeded()
                 }
                 return .none
 
             case .selectMode(let mode):
+                state.hasManuallyChosenMode = true
                 state.mode = mode
                 return .none
 
@@ -226,7 +414,7 @@ struct WatchRecordingsFeature {
                       let doc = state.activeTranscript,
                       let first = state.selectedUnits.first,
                       let last = state.selectedUnits.last,
-                      let selectedText = state.mergedSelectedText.nonBlank else {
+                      let selectedText = state.draftSelectedTextForSubmission.nonBlank else {
                     state.error = "请先选至少一句对话。"
                     return .none
                 }
@@ -253,6 +441,8 @@ struct WatchRecordingsFeature {
             case .failed(let message):
                 state.isLoading = false
                 state.isLoadingTranscript = false
+                state.isRetranslating = false
+                state.isSavingVocabulary = false
                 state.isSubmitting = false
                 state.error = message
                 return .none
