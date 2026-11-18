@@ -1,0 +1,856 @@
+{
+  "sourceLanguage": "en",
+  "version": "1.0",
+  "strings": {
+    "Adjacent sentences or paragraph context around the English text.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adjacent sentences or paragraph context around the English text."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "英文内容前后的相邻句子或段落背景。"
+          }
+        }
+      }
+    },
+    "Answer ID": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Answer ID"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回答 ID"
+          }
+        }
+      }
+    },
+    "Ask about the English you selected in a LingoTrail photo.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask about the English you selected in a LingoTrail photo."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "询问你在 LingoTrail 照片中选中的英文。"
+          }
+        }
+      }
+    },
+    "Asks a follow-up English question on the same LingoTrail study record using the Record ID and Answer ID from an earlier result.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Asks a follow-up English question on the same LingoTrail study record using the Record ID and Answer ID from an earlier result."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用上一轮结果返回的记录 ID 和回答 ID，在同一条灵格学习记录上继续追问英语问题。"
+          }
+        }
+      }
+    },
+    "Check LingoTrail Siri Connection": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check LingoTrail Siri Connection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查灵格 Siri 连接"
+          }
+        }
+      }
+    },
+    "Checks that Siri can call the LingoTrail app. Returns a confirmation without sending a question to the Mac.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checks that Siri can call the LingoTrail app. Returns a confirmation without sending a question to the Mac."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查 Siri 能否调用 LingoTrail（灵格），直接返回确认结果，不向 Mac 发送学习请求。"
+          }
+        }
+      }
+    },
+    "English text": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "English text"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "英文原文或页面内容"
+          }
+        }
+      }
+    },
+    "English text to teach or explain, including English visible on the current webpage or screen, selected text, or words spoken by the user.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "English text to teach or explain, including English visible on the current webpage or screen, selected text, or words spoken by the user."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要教学或讲解的英文文本，包括当前正在浏览的网页或屏幕上的英文内容、选中的句子，或用户说出的英文。"
+          }
+        }
+      }
+    },
+    "Explain English with LingoTrail": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Explain English with LingoTrail"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用灵格讲解英语"
+          }
+        }
+      }
+    },
+    "Explain Selected English": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Explain Selected English"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "讲解选中的英文"
+          }
+        }
+      }
+    },
+    "Follow Up on a LingoTrail Answer": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Follow Up on a LingoTrail Answer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "追问灵格英语讲解"
+          }
+        }
+      }
+    },
+    "Follow-up question": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Follow-up question"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "追问内容"
+          }
+        }
+      }
+    },
+    "Learning question": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Learning question"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "学习问题"
+          }
+        }
+      }
+    },
+    "LingoTrail English": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LingoTrail English"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "灵格英语内容"
+          }
+        }
+      }
+    },
+    "LingoTrail is connected to Siri.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LingoTrail is connected to Siri."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "灵格已成功连接 Siri。"
+          }
+        }
+      }
+    },
+    "LingoTrail kept your question on this iPhone. It hasn't confirmed delivery to the Mac yet.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LingoTrail kept your question on this iPhone. It hasn't confirmed delivery to the Mac yet."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "问题已暂存在这部 iPhone 上，连上 Mac 后会自动发送。"
+          }
+        }
+      }
+    },
+    "LingoTrail saved your question on the Mac. The answer is still being prepared.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LingoTrail saved your question on the Mac. The answer is still being prepared."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "问题已保存到 Mac，正在生成讲解，可点下方按钮打开查看。"
+          }
+        }
+      }
+    },
+    "LingoTrail selection": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LingoTrail selection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "灵格应用内选中内容"
+          }
+        }
+      }
+    },
+    "Mac couldn't complete the answer. Open LingoTrail for details.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac couldn't complete the answer. Open LingoTrail for details."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac 未能完成讲解，请打开 LingoTrail 查看详情。"
+          }
+        }
+      }
+    },
+    "Open LingoTrail Study": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open LingoTrail Study"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开灵格学习记录"
+          }
+        }
+      }
+    },
+    "Open study": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open study"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开完整讲解"
+          }
+        }
+      }
+    },
+    "Opens the saved English study record in LingoTrail.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens the saved English study record in LingoTrail."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 LingoTrail 中打开已保存的英语学习记录。"
+          }
+        }
+      }
+    },
+    "Page or source title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Page or source title"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "网页或来源标题"
+          }
+        }
+      }
+    },
+    "Please select or read the English sentence on the page you want LingoTrail to explain.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Please select or read the English sentence on the page you want LingoTrail to explain."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还没读到当前页面的英文正文，请选中页面里的英文句子，或直接念出想学的英文。"
+          }
+        }
+      }
+    },
+    "Question": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Question"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "问题"
+          }
+        }
+      }
+    },
+    "Read a LingoTrail Answer": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read a LingoTrail Answer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "读取灵格英语回答"
+          }
+        }
+      }
+    },
+    "Reads an existing LingoTrail English answer from the Mac without generating it again. Requires the exact Record ID and Answer ID.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reads an existing LingoTrail English answer from the Mac without generating it again. Requires the exact Record ID and Answer ID."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从 Mac 读取已生成的灵格英语回答，不重复生成。需要提供准确的记录 ID 和回答 ID。"
+          }
+        }
+      }
+    },
+    "Record ID": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Record ID"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "记录 ID"
+          }
+        }
+      }
+    },
+    "Saved English study record": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved English study record"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存的英语学习记录"
+          }
+        }
+      }
+    },
+    "Selected English": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selected English"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选中的英文"
+          }
+        }
+      }
+    },
+    "Selected English in LingoTrail": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selected English in LingoTrail"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LingoTrail 中选中的英文"
+          }
+        }
+      }
+    },
+    "Source Kind": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Source Kind"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "来源类型"
+          }
+        }
+      }
+    },
+    "Source Title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Source Title"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "来源标题"
+          }
+        }
+      }
+    },
+    "Standalone question": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Standalone question"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "独立英语问题"
+          }
+        }
+      }
+    },
+    "Surrounding Context": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Surrounding Context"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前后文语境"
+          }
+        }
+      }
+    },
+    "Surrounding paragraphs or page context that help clarify tone and meaning.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Surrounding paragraphs or page context that help clarify tone and meaning."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "帮助理解语气和含义的前后段落或页面背景。"
+          }
+        }
+      }
+    },
+    "Teaches and explains English from the webpage or screen currently being browsed, selected text, or a spoken English question, and saves the study note to the Mac English library.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Teaches and explains English from the webpage or screen currently being browsed, selected text, or a spoken English question, and saves the study note to the Mac English library."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "讲解当前正在浏览的网页或屏幕上的英语内容、选中的英文句子或口头提出的英语问题，并将学习笔记保存到 Mac 英语知识库。"
+          }
+        }
+      }
+    },
+    "The English phrase, sentence, or webpage excerpt stored or selected in LingoTrail.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The English phrase, sentence, or webpage excerpt stored or selected in LingoTrail."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 LingoTrail 中选中或保存的英文短语、句子或网页片段。"
+          }
+        }
+      }
+    },
+    "The active selection or study record inside LingoTrail when the user is viewing LingoTrail.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The active selection or study record inside LingoTrail when the user is viewing LingoTrail."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用户在 LingoTrail（灵格）应用内正在查看或选中的英语学习内容。"
+          }
+        }
+      }
+    },
+    "The exact Answer ID returned by LingoTrail.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The exact Answer ID returned by LingoTrail."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "灵格返回的准确回答 ID。"
+          }
+        }
+      }
+    },
+    "The exact Record ID returned by LingoTrail.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The exact Record ID returned by LingoTrail."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "灵格返回的准确记录 ID。"
+          }
+        }
+      }
+    },
+    "The exact Record ID returned by the earlier LingoTrail tool.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The exact Record ID returned by the earlier LingoTrail tool."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上一轮灵格工具返回的准确记录 ID。"
+          }
+        }
+      }
+    },
+    "The exact completed Answer ID returned by the earlier LingoTrail tool.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The exact completed Answer ID returned by the earlier LingoTrail tool."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上一轮灵格工具返回的准确回答 ID。"
+          }
+        }
+      }
+    },
+    "The user's follow-up question about that English explanation.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The user's follow-up question about that English explanation."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用户针对刚才那段英语讲解提出的追问。"
+          }
+        }
+      }
+    },
+    "The user's saved or typed English learning question for this target, if any.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The user's saved or typed English learning question for this target, if any."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用户针对这条内容保存或输入的英语学习问题（如有）。"
+          }
+        }
+      }
+    },
+    "The user's specific English learning request or question, such as explaining key phrases on this page.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The user's specific English learning request or question, such as explaining key phrases on this page."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用户的具体英语学习请求或提问，例如讲讲这页的重点英语表达。"
+          }
+        }
+      }
+    },
+    "Title of the webpage, article, or app screen currently being browsed, if available.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Title of the webpage, article, or app screen currently being browsed, if available."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前正在浏览的网页、文章或屏幕标题（如有）。"
+          }
+        }
+      }
+    },
+    "Title of the webpage, book, or source where this English appeared.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Title of the webpage, book, or source where this English appeared."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这段英文所在的网页、书籍或来源标题。"
+          }
+        }
+      }
+    },
+    "True when the user asks a self-contained English question that does not need source text, such as how to say a Chinese idea in English or a grammar rule.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "True when the user asks a self-contained English question that does not need source text, such as how to say a Chinese idea in English or a grammar rule."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当用户提出不需要网页或屏幕英文原文的独立英语问题（例如某句中文用英语怎么地道表达，或语法辨析）时设为 true。"
+          }
+        }
+      }
+    },
+    "Whether this target is an active photo selection or a saved study record.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Whether this target is an active photo selection or a saved study record."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标识这条内容是当前照片选区还是已保存的学习记录。"
+          }
+        }
+      }
+    }
+  }
+}

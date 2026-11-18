@@ -148,20 +148,39 @@ actor StudyRepository {
         return id
     }
 
-    func submitSiri(original: String?, context: String?, question: String?) throws -> (String, String) {
-        guard original?.nonBlank != nil || question?.nonBlank != nil else {
+    func submitSiri(original: String?, context: String?, sourceTitle: String? = nil, question: String?) throws -> (String, String) {
+        let cleanOriginal = Self.boundedUTF8(original?.nonBlank, maxBytes: 24 * 1024)
+        let cleanContext = Self.boundedUTF8(context?.nonBlank, maxBytes: 32 * 1024)
+        let cleanTitle = Self.boundedUTF8(sourceTitle?.nonBlank, maxBytes: 1024)
+        let cleanQuestion = Self.boundedUTF8(question?.nonBlank, maxBytes: 8 * 1024)
+        guard cleanOriginal != nil || cleanQuestion != nil else {
             throw TrailError.message("请说出要解释的英文。")
         }
         let event = newID()
         let now = nowInMilliseconds()
-        let input = StudyInput(selectedText: original ?? "", contextText: context)
-        let draft = CommandDraft(type: .createEvent, input: input, question: question, occurredAtMs: now)
+        let input = StudyInput(selectedText: cleanOriginal ?? "", contextText: cleanContext, sourceTitle: cleanTitle)
+        let draft = CommandDraft(type: .createEvent, input: input, question: cleanQuestion, occurredAtMs: now)
         try draft.validate()
         return try db.transaction {
             try db.execute("INSERT INTO local_studies (id, input_json, question, created_at_ms, source, mode) VALUES (?, ?, ?, ?, 'siri', 'comprehension')",
-                [.text(event), .blob(try APIJSON.encode(input)), SQLValue(question), .integer(now)])
+                [.text(event), .blob(try APIJSON.encode(input)), SQLValue(cleanQuestion), .integer(now)])
             return (event, try insert(draft, eventID: event, initialRevision: nil))
         }
+    }
+
+    private static func boundedUTF8(_ text: String?, maxBytes: Int) -> String? {
+        guard let text = text?.nonBlank else { return nil }
+        if text.utf8.count <= maxBytes { return text }
+        var result = ""
+        result.reserveCapacity(min(text.count, maxBytes))
+        var used = 0
+        for ch in text {
+            let len = String(ch).utf8.count
+            if used + len > maxBytes { break }
+            result.append(ch)
+            used += len
+        }
+        return result.nonBlank
     }
 
     @discardableResult

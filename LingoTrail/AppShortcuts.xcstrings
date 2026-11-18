@@ -1,0 +1,50 @@
+{
+  "sourceLanguage": "en",
+  "version": "1.0",
+  "strings": {
+    "Explain this sentence in ${applicationName}": {
+      "extractionState": "extracted_with_value",
+      "localizations": {
+        "en": {
+          "stringSet": {
+            "state": "translated",
+            "values": [
+              "Explain this sentence in ${applicationName}"
+            ]
+          }
+        },
+        "zh-Hans": {
+          "stringSet": {
+            "state": "translated",
+            "values": [
+              "在${applicationName}中讲解这句话",
+              "用${applicationName}讲讲这句话"
+            ]
+          }
+        }
+      }
+    },
+    "Ask ${applicationName} about this English": {
+      "extractionState": "extracted_with_value",
+      "localizations": {
+        "en": {
+          "stringSet": {
+            "state": "translated",
+            "values": [
+              "Ask ${applicationName} about this English"
+            ]
+          }
+        },
+        "zh-Hans": {
+          "stringSet": {
+            "state": "translated",
+            "values": [
+              "问问${applicationName}这段英语",
+              "用${applicationName}讲解这段英文"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

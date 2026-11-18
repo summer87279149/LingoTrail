@@ -36,7 +36,9 @@ public struct TrailRootView: View {
             return try await SiriStudy.ask(original: original, context: capture.context.nonBlank,
                                           question: question?.nonBlank ?? capture.question.nonBlank)
         }
-        guard let item = applicationStore.studies.first(where: { $0.id == target.id && !$0.isDiscarded }) else {
+        let diskStudies = await LiveStudyClient.siriRecentStudies(limit: 200)
+        let merged = Self.mergedActiveStudies(memoryStudies: applicationStore.studies, diskStudies: diskStudies)
+        guard let item = merged.first(where: { $0.id == target.id }) else {
             return nil
         }
         if let q = question?.nonBlank,
@@ -51,40 +53,107 @@ public struct TrailRootView: View {
         return try await SiriStudy.ask(
             original: original,
             context: item.latestInput.contextText?.nonBlank,
+            sourceTitle: item.latestInput.sourceTitle?.nonBlank,
             question: question?.nonBlank ?? item.question?.nonBlank
         )
     }
 
     @available(iOS 27.3, macOS 27.3, *)
-    static func siriTargets(_ ids: [String]) -> [SiriStudyTarget] {
-        let captureTarget: (String, SiriStudyTarget)? = applicationStore.capture.flatMap { capture in
-            guard let cid = selectionID(photo: capture.requestId, text: capture.text, context: capture.context) else {
-                return nil
+    static func siriTargets(_ ids: [String]) async -> [SiriStudyTarget] {
+        let diskStudies = await LiveStudyClient.siriRecentStudies(limit: 200)
+        let all = Self.resolveSiriTargets(
+            capture: applicationStore.capture,
+            memoryStudies: applicationStore.studies,
+            diskStudies: diskStudies
+        )
+        let byID = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
+        return ids.compactMap { byID[$0] }
+    }
+
+    @available(iOS 27.3, macOS 27.3, *)
+    static func siriMatchingTargets(_ query: String) async -> [SiriStudyTarget] {
+        let diskStudies = await LiveStudyClient.siriRecentStudies(limit: 100)
+        let all = Self.resolveSiriTargets(
+            capture: applicationStore.capture,
+            memoryStudies: applicationStore.studies,
+            diskStudies: diskStudies
+        )
+        guard let needle = query.nonBlank?.lowercased() else {
+            return Array(all.prefix(20))
+        }
+        return Array(all.filter { target in
+            target.selectedText.lowercased().contains(needle)
+                || (target.contextText?.lowercased().contains(needle) == true)
+                || (target.sourceTitle?.lowercased().contains(needle) == true)
+                || (target.question?.lowercased().contains(needle) == true)
+        }.prefix(25))
+    }
+
+    @available(iOS 27.3, macOS 27.3, *)
+    static func siriSuggestedTargets() async -> [SiriStudyTarget] {
+        let diskStudies = await LiveStudyClient.siriRecentStudies(limit: 20)
+        return Array(Self.resolveSiriTargets(
+            capture: applicationStore.capture,
+            memoryStudies: applicationStore.studies,
+            diskStudies: diskStudies
+        ).prefix(20))
+    }
+
+    @available(iOS 27.3, macOS 27.3, *)
+    static func siriAllTargets() async -> [SiriStudyTarget] {
+        let diskStudies = await LiveStudyClient.siriRecentStudies(limit: 50)
+        return Array(Self.resolveSiriTargets(
+            capture: applicationStore.capture,
+            memoryStudies: applicationStore.studies,
+            diskStudies: diskStudies
+        ).prefix(50))
+    }
+
+    static func mergedActiveStudies(memoryStudies: [LocalStudy], diskStudies: [LocalStudy]) -> [LocalStudy] {
+        var result: [LocalStudy] = []
+        var seen: Set<String> = []
+        for item in memoryStudies where !item.isDiscarded {
+            if seen.insert(item.id).inserted {
+                result.append(item)
             }
-            return (cid, SiriStudyTarget(
+        }
+        for item in diskStudies where !item.isDiscarded {
+            if seen.insert(item.id).inserted {
+                result.append(item)
+            }
+        }
+        return result
+    }
+
+    @available(iOS 27.3, macOS 27.3, *)
+    static func resolveSiriTargets(
+        capture: CaptureFeature.State?,
+        memoryStudies: [LocalStudy],
+        diskStudies: [LocalStudy]
+    ) -> [SiriStudyTarget] {
+        var targets: [SiriStudyTarget] = []
+        if let capture,
+           let cid = selectionID(photo: capture.requestId, text: capture.text, context: capture.context) {
+            targets.append(SiriStudyTarget(
                 id: cid,
                 selectedText: capture.text,
                 contextText: capture.context.nonBlank,
+                sourceTitle: nil,
                 question: capture.question.nonBlank,
                 sourceKind: "selection"
             ))
         }
-        let studiesByID = Dictionary(
-            uniqueKeysWithValues: applicationStore.studies.filter { !$0.isDiscarded }.map { ($0.id, $0) }
-        )
-        return ids.compactMap { id in
-            if let captureTarget, captureTarget.0 == id {
-                return captureTarget.1
-            }
-            guard let item = studiesByID[id] else { return nil }
-            return SiriStudyTarget(
+        for item in mergedActiveStudies(memoryStudies: memoryStudies, diskStudies: diskStudies) {
+            targets.append(SiriStudyTarget(
                 id: item.id,
                 selectedText: item.latestInput.selectedText,
                 contextText: item.latestInput.contextText?.nonBlank,
+                sourceTitle: item.latestInput.sourceTitle?.nonBlank,
                 question: item.question?.nonBlank,
                 sourceKind: "record"
-            )
+            ))
         }
+        return targets
     }
 
     private static func selectionID(photo: UUID?, text: String, context: String) -> String? {

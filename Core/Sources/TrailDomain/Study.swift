@@ -304,6 +304,7 @@ package struct StudyInput: Codable, Sendable {
         }
         guard selectedText.utf8.count <= 64 * 1024,
               (contextText?.utf8.count ?? 0) <= 256 * 1024,
+              (sourceTitle?.utf8.count ?? 0) <= 4096,
               try APIJSON.encode(contextPayload).count <= 512 * 1024 else {
             throw TrailError.message("文字超过上限，请缩小选区或裁剪图片。")
         }
@@ -509,6 +510,7 @@ package struct EventSnapshot: Codable, Sendable {
         package let version: Int
         package let selectedText: String
         package let contextText: String?
+        package var sourceTitle: String? = nil
     }
 
     package let event: Event
@@ -613,6 +615,9 @@ package struct LocalStudy: Identifiable, Sendable {
         if let remote = snapshot?.currentInput {
             value.selectedText = remote.selectedText
             value.contextText = remote.contextText
+            if let remoteTitle = remote.sourceTitle {
+                value.sourceTitle = remoteTitle
+            }
         }
         return value
     }

@@ -61,14 +61,25 @@ package enum LiveStudyClient {
         try await service.storage().recentAcknowledgedAudioIDs()
     }
 
-    package static func askSiri(original: String?, context: String?, question: String?) async throws -> (String, String) {
-        try await service.storage().submitSiri(original: original, context: context, question: question)
+    package static func askSiri(original: String?, context: String?, sourceTitle: String? = nil, question: String?) async throws -> (String, String) {
+        try await service.storage().submitSiri(original: original, context: context, sourceTitle: sourceTitle, question: question)
+    }
+
+    package static func siriRecentStudies(limit: Int = 50) async -> [LocalStudy] {
+        guard let repo = try? await service.storage(),
+              let all = try? await repo.studies() else { return [] }
+        return Array(all.filter { !$0.isDiscarded }.prefix(max(1, limit)))
     }
 
     package static func followUp(event: String, message: String, question: String) async throws -> String {
         let repository = try await service.storage()
-        guard let current = try await repository.studies().first(where: { $0.id == event }),
-              let snapshot = current.snapshot, let input = snapshot.currentInput else {
+        var current = try await repository.studies().first(where: { $0.id == event })
+        if current?.snapshot == nil, let api = try? await service.ensureConnectedAPI(),
+           let remote = try? await api.event(event) {
+            try? await repository.saveSnapshot(remote)
+            current = try await repository.studies().first(where: { $0.id == event })
+        }
+        guard let current, let snapshot = current.snapshot, let input = snapshot.currentInput else {
             throw TrailError.message("请先打开这条学习记录。")
         }
         return try await repository.enqueue(.init(type: .ask, question: question, inputVersion: input.version,

@@ -2,6 +2,27 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>INAlternativeAppNames</key>
+    <array>
+        <dict>
+            <key>INAlternativeAppName</key>
+            <string>灵格</string>
+            <key>INAlternativeAppNamePronunciationHint</key>
+            <string>ling ge</string>
+        </dict>
+        <dict>
+            <key>INAlternativeAppName</key>
+            <string>英语知识库</string>
+            <key>INAlternativeAppNamePronunciationHint</key>
+            <string>ying yu zhi shi ku</string>
+        </dict>
+        <dict>
+            <key>INAlternativeAppName</key>
+            <string>Lingo Trail</string>
+            <key>INAlternativeAppNamePronunciationHint</key>
+            <string>lingo trail</string>
+        </dict>
+    </array>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSExceptionDomains</key>
