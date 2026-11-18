@@ -276,6 +276,7 @@ package enum LiveStudyClient {
             cachedModelSettings: { Self.readCachedModelSettings() },
             modelSettings: { try await service.modelSettings() },
             updateModelSettings: { try await service.updateModelSettings($0) },
+            cachedKnowledgeItems: { Self.readCachedKnowledgeItems() },
             knowledgeItems: { try await service.knowledgeItems() },
             knowledgeItemDetail: { try await service.knowledgeItemDetail($0) },
             cancelQueuedCommand: { try await service.storage().cancelQueuedCommand($0) }
@@ -548,12 +549,22 @@ private actor Service {
     }
 
     func knowledgeItems() async throws -> [KnowledgeItemSummary] {
-        if let api = try? await ensureConnectedAPI(),
-           let remote = try? await api.knowledgeItems() {
+        let api: MacAPI
+        do {
+            api = try await ensureConnectedAPI()
+        } catch let err as URLError {
+            throw TrailError.message(Self.connectionError(err))
+        }
+        do {
+            let remote = try await api.knowledgeItems()
             LiveStudyClient.writeCachedKnowledgeItems(remote)
             return remote
+        } catch let apiError as APIError where apiError.status == 401 {
+            UserDefaults.standard.set(false, forKey: connectedKey)
+            throw apiError
+        } catch let err as URLError {
+            throw TrailError.message(Self.connectionError(err))
         }
-        return LiveStudyClient.readCachedKnowledgeItems()
     }
 
     func knowledgeItemDetail(_ id: String) async throws -> KnowledgeItemDetail {

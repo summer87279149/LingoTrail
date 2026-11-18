@@ -13,6 +13,7 @@ struct VocabularyLibraryFeature {
         var selectedItemID: String?
         var selectedDetail: KnowledgeItemDetail?
         var isLoadingDetail = false
+        var offlineHint: String?
         var error: String?
 
         var filteredItems: [KnowledgeItemSummary] {
@@ -33,6 +34,7 @@ struct VocabularyLibraryFeature {
         case start
         case reload
         case loadedItems([KnowledgeItemSummary])
+        case loadFailed(String)
         case selectItem(String?)
         case loadedDetail(String, KnowledgeItemDetail)
         case failed(String)
@@ -56,19 +58,42 @@ struct VocabularyLibraryFeature {
             case .clearError:
                 state.error = nil
                 return .none
-            case .start, .reload:
+            case .start:
+                if state.items.isEmpty {
+                    let cached = study.cachedKnowledgeItems()
+                    if !cached.isEmpty {
+                        state.items = cached
+                    }
+                }
+                state.offlineHint = nil
                 state.isLoading = state.items.isEmpty
                 return .run { [study] send in
                     do {
                         let loaded = try await study.knowledgeItems()
                         await send(.loadedItems(loaded))
                     } catch {
-                        await send(.failed(shownError(error, fallback: "词库读取失败。")))
+                        await send(.loadFailed(shownError(error, fallback: "暂时连不上 Mac。")))
+                    }
+                }
+            case .reload:
+                state.offlineHint = nil
+                state.isLoading = state.items.isEmpty
+                return .run { [study] send in
+                    do {
+                        let loaded = try await study.knowledgeItems()
+                        await send(.loadedItems(loaded))
+                    } catch {
+                        await send(.loadFailed(shownError(error, fallback: "暂时连不上 Mac。")))
                     }
                 }
             case .loadedItems(let items):
                 state.items = items
                 state.isLoading = false
+                state.offlineHint = nil
+                return .none
+            case .loadFailed(let message):
+                state.isLoading = false
+                state.offlineHint = message
                 return .none
             case .selectItem(let id):
                 state.selectedItemID = id

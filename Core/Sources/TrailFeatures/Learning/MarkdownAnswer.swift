@@ -6,9 +6,15 @@ struct MarkdownAnswer: View {
     let markdown: String
     var onAddSelection: ((String) -> Void)? = nil
     var onAskFollowUp: ((String) -> Void)? = nil
+    @State private var selectionBridge = MarkdownSelectionBridge()
 
     var body: some View {
-        MarkdownView(text: markdown, config: config, listener: listener)
+        let _ = selectionBridge.update(
+            onAddSelection: onAddSelection,
+            onAskFollowUp: onAskFollowUp
+        )
+        MarkdownView(text: markdown, config: config, listener: selectionBridge)
+            .textSelection(.enabled)
             .tint(TrailStyle.accent)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -19,6 +25,9 @@ struct MarkdownAnswer: View {
 
     private var config: MarkdownRenderConfig {
         guard hasContextMenu else { return Self.sharedConfig }
+        if onAddSelection != nil && onAskFollowUp != nil {
+            return Self.selectableConfig
+        }
         var items: [TextContextMenuItem] = []
         if onAddSelection != nil {
             items.append(TextContextMenuItem(id: "add-to-learning", title: "加入学习"))
@@ -29,15 +38,11 @@ struct MarkdownAnswer: View {
         return Self.makeConfig(menuItems: items)
     }
 
-    private var listener: MarkdownListener? {
-        guard hasContextMenu else { return nil }
-        return MarkdownSelectionListener(
-            onAddSelection: onAddSelection,
-            onAskFollowUp: onAskFollowUp
-        )
-    }
-
     private static let sharedConfig: MarkdownRenderConfig = makeConfig(menuItems: [])
+    private static let selectableConfig: MarkdownRenderConfig = makeConfig(menuItems: [
+        TextContextMenuItem(id: "add-to-learning", title: "加入学习"),
+        TextContextMenuItem(id: "ask-followup", title: "追问这词")
+    ])
 
     private static func makeConfig(menuItems: [TextContextMenuItem]) -> MarkdownRenderConfig {
         let body = streamingTextFonts(size: 16, weight: .regular)
@@ -111,16 +116,19 @@ struct MarkdownAnswer: View {
     }
 }
 
-private final class MarkdownSelectionListener: MarkdownListener, @unchecked Sendable {
-    private let onAddSelection: ((String) -> Void)?
-    private let onAskFollowUp: ((String) -> Void)?
+private final class MarkdownSelectionBridge: MarkdownListener, @unchecked Sendable {
+    private let lock = NSLock()
+    private var onAddSelection: ((String) -> Void)?
+    private var onAskFollowUp: ((String) -> Void)?
 
-    init(
+    func update(
         onAddSelection: ((String) -> Void)?,
         onAskFollowUp: ((String) -> Void)?
     ) {
-        self.onAddSelection = onAddSelection
-        self.onAskFollowUp = onAskFollowUp
+        lock.withLock {
+            self.onAddSelection = onAddSelection
+            self.onAskFollowUp = onAskFollowUp
+        }
     }
 
     func onRender(markdown: RenderableDocument) async {}
@@ -131,15 +139,21 @@ private final class MarkdownSelectionListener: MarkdownListener, @unchecked Send
     func onContextMenuTap(id: String, selectedContent: String) async {
         let trimmed = selectedContent.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        await MainActor.run {
-            switch id {
-            case "add-to-learning":
-                self.onAddSelection?(trimmed)
-            case "ask-followup":
-                self.onAskFollowUp?(trimmed)
-            default:
-                break
-            }
+        await invokeAction(id: id, selectedContent: trimmed)
+    }
+
+    @MainActor
+    private func invokeAction(id: String, selectedContent: String) {
+        let (addHandler, askHandler) = lock.withLock {
+            (onAddSelection, onAskFollowUp)
+        }
+        switch id {
+        case "add-to-learning":
+            addHandler?(selectedContent)
+        case "ask-followup":
+            askHandler?(selectedContent)
+        default:
+            break
         }
     }
 }
@@ -167,6 +181,7 @@ struct SelectableSourceTextView: UIViewRepresentable {
         textView.backgroundColor = .clear
         textView.textContainerInset = .zero
         textView.textContainer.lineFragmentPadding = 0
+        textView.adjustsFontForContentSizeCategory = true
         textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textView.setContentHuggingPriority(.required, for: .vertical)
         textView.delegate = context.coordinator
@@ -183,9 +198,13 @@ struct SelectableSourceTextView: UIViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize {
-        let targetWidth = proposal.width ?? 320
-        guard targetWidth > 0, targetWidth.isFinite else {
-            return uiView.intrinsicContentSize
+        let rawWidth = proposal.width
+        let targetWidth: CGFloat
+        if let rawWidth, rawWidth > 0, rawWidth.isFinite {
+            targetWidth = rawWidth
+        } else {
+            let boundsWidth = uiView.bounds.width
+            targetWidth = boundsWidth > 0 ? boundsWidth : 320
         }
         let fitted = uiView.sizeThatFits(CGSize(width: targetWidth, height: .greatestFiniteMagnitude))
         return CGSize(width: targetWidth, height: ceil(fitted.height))
@@ -198,7 +217,7 @@ struct SelectableSourceTextView: UIViewRepresentable {
             let base = UIFont.preferredFont(forTextStyle: .title2)
             let serifDesc = base.fontDescriptor.withDesign(.serif)?.withSymbolicTraits(.traitBold)
                 ?? base.fontDescriptor
-            textView.font = UIFont(descriptor: serifDesc, size: 22)
+            textView.font = UIFont(descriptor: serifDesc, size: 0)
             textView.textColor = UIColor(TrailStyle.ink)
             textView.accessibilityTraits = [.header, .staticText]
         case .context:

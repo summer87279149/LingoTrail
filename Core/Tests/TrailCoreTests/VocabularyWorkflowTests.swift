@@ -428,4 +428,192 @@ struct VocabularyWorkflowTests {
         await store.send(.cancelQueuedOccurrence("pending-cmd-123")).finish()
         #expect(cancelledIDs.value == ["pending-cmd-123"])
     }
+
+    @Test("VocabularyLibraryFeature seeds offline cache, tracks offlineHint without false empty state, and clears it on reload")
+    @MainActor
+    func vocabularyLibraryOfflineCacheAndEmptyBehavior() async throws {
+        let cached = [
+            KnowledgeItemSummary(
+                id: "item-cached",
+                kind: "word",
+                canonicalExpression: "resilient",
+                normalizedKey: "resilient",
+                createdAtMs: 1_763_400_000_000,
+                updatedAtMs: 1_763_400_100_000,
+                relatedEventCount: 1,
+                encounterCount: 1,
+                senseCount: 1,
+                senseSummary: "有韧性的"
+            )
+        ]
+        let isOnline = LockIsolated(false)
+        let remoteItems = [
+            KnowledgeItemSummary(
+                id: "item-fresh",
+                kind: "phrase",
+                canonicalExpression: "hang in there",
+                normalizedKey: "hang in there",
+                createdAtMs: 1_763_400_200_000,
+                updatedAtMs: 1_763_400_300_000,
+                relatedEventCount: 1,
+                encounterCount: 1,
+                senseCount: 1,
+                senseSummary: "坚持住"
+            )
+        ]
+
+        let cachedStore = TestStore(initialState: VocabularyLibraryFeature.State()) {
+            VocabularyLibraryFeature()
+        } withDependencies: {
+            $0.study = StudyClient(
+                list: { [] },
+                submit: { _, _, _ in "" },
+                enqueue: { _, _, _ in },
+                supplyOriginal: { _, _ in },
+                flush: { _ in },
+                refresh: { _ in },
+                observe: { _, _ in },
+                resolveConflict: { _, _, _, _ in },
+                cancelRejected: { _ in },
+                connection: { nil },
+                connect: { MacConnection(address: "http://macmini.sgponte:8792") },
+                watchNetwork: { AsyncStream { $0.finish() } },
+                watchAudioEvents: { AsyncStream { $0.finish() } },
+                watchRecordings: { [] },
+                watchTranscript: { _ in fatalError() },
+                selectWatchTranscript: { _ in "" },
+                cachedKnowledgeItems: { cached },
+                knowledgeItems: {
+                    if !isOnline.value {
+                        throw TrailError.message("离线了")
+                    }
+                    return remoteItems
+                }
+            )
+        }
+
+        await cachedStore.send(.start) {
+            $0.items = cached
+            $0.isLoading = false
+        }
+        await cachedStore.receive(.loadFailed("离线了")) {
+            $0.offlineHint = "离线了"
+        }
+
+        // Coming back online and reloading replaces items and clears offlineHint
+        isOnline.setValue(true)
+        await cachedStore.send(.reload) {
+            $0.offlineHint = nil
+        }
+        await cachedStore.receive(.loadedItems(remoteItems)) {
+            $0.items = remoteItems
+        }
+
+        // 2. Offline with NO cached items preserves items == [] and offlineHint != nil (never shows "词库目前为空")
+        let emptyOfflineStore = TestStore(initialState: VocabularyLibraryFeature.State()) {
+            VocabularyLibraryFeature()
+        } withDependencies: {
+            $0.study = StudyClient(
+                list: { [] },
+                submit: { _, _, _ in "" },
+                enqueue: { _, _, _ in },
+                supplyOriginal: { _, _ in },
+                flush: { _ in },
+                refresh: { _ in },
+                observe: { _, _ in },
+                resolveConflict: { _, _, _, _ in },
+                cancelRejected: { _ in },
+                connection: { nil },
+                connect: { MacConnection(address: "http://macmini.sgponte:8792") },
+                watchNetwork: { AsyncStream { $0.finish() } },
+                watchAudioEvents: { AsyncStream { $0.finish() } },
+                watchRecordings: { [] },
+                watchTranscript: { _ in fatalError() },
+                selectWatchTranscript: { _ in "" },
+                cachedKnowledgeItems: { [] },
+                knowledgeItems: { throw TrailError.message("尚未连接 Mac") }
+            )
+        }
+
+        await emptyOfflineStore.send(.start)
+        await emptyOfflineStore.receive(.loadFailed("尚未连接 Mac")) {
+            $0.isLoading = false
+            $0.offlineHint = "尚未连接 Mac"
+        }
+    }
+
+    @Test("StudyRepository distinguishes unfrozen queued add_occurrence (cancellable) from frozen command (protected)")
+    func frozenVsUnfrozenOccurrenceCommand() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appending(path: "lingotrail-frozen-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let repo = try StudyRepository(directory: dir)
+        let studyID = UUID().uuidString.lowercased()
+        let msgID = UUID().uuidString.lowercased()
+        let snapshot = EventSnapshot(
+            event: .init(id: studyID, revision: 1, status: "active", masteryRating: 0),
+            inputs: [.init(version: 1, selectedText: "I tapped into their notes.", contextText: nil)],
+            messages: [
+                .init(
+                    id: msgID,
+                    inputVersion: 1,
+                    messageIndex: 1,
+                    role: "assistant",
+                    generationStatus: "completed",
+                    contentRevision: 1,
+                    contentMarkdown: "说明",
+                    favoritedAtMs: nil,
+                    errorCode: nil,
+                    candidates: []
+                )
+            ],
+            occurrences: []
+        )
+        try await repo.saveSnapshot(snapshot)
+
+        // Enqueue 1 unfrozen occurrence + 1 frozen occurrence
+        try await repo.enqueue(
+            CommandDraft(
+                type: .addOccurrence,
+                inputVersion: 1,
+                messageId: msgID,
+                originKind: "source_text",
+                anchorField: "selected_text",
+                surfaceText: "tapped into"
+            ),
+            eventID: studyID,
+            observedRevision: 1
+        )
+        try await repo.enqueue(
+            CommandDraft(
+                type: .addOccurrence,
+                inputVersion: 1,
+                messageId: msgID,
+                originKind: "source_text",
+                anchorField: "selected_text",
+                surfaceText: "notes"
+            ),
+            eventID: studyID,
+            observedRevision: 1
+        )
+
+        let studyBefore = try #require(await repo.study(id: studyID))
+        let unfrozen = try #require(studyBefore.commands.first(where: { $0.draft.surfaceText == "tapped into" }))
+        let frozenTarget = try #require(studyBefore.commands.first(where: { $0.draft.surfaceText == "notes" }))
+        #expect(unfrozen.state == "queued" && unfrozen.body == nil)
+
+        // Freeze the second command cleanly
+        _ = try await repo.freeze(frozenTarget)
+        let afterFreeze = try #require(await repo.study(id: studyID))
+        let frozen = try #require(afterFreeze.commands.first(where: { $0.id == frozenTarget.id }))
+        #expect(frozen.body != nil)
+
+        // Attempting to cancel frozen command must preserve it; cancelling unfrozen removes only the unfrozen one
+        try await repo.cancelQueuedCommand(frozen.id)
+        try await repo.cancelQueuedCommand(unfrozen.id)
+        let afterCancel = try #require(await repo.study(id: studyID))
+        #expect(afterCancel.commands.contains(where: { $0.id == frozen.id }))
+        #expect(!afterCancel.commands.contains(where: { $0.id == unfrozen.id }))
+    }
 }

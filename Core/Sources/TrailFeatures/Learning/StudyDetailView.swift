@@ -21,6 +21,11 @@ struct StudyDetailView: View {
 
     private var canSelectTerms: Bool {
         item.revision != nil && !item.isDiscarded
+            && !item.commands.contains {
+                $0.draft.type == .replaceInput
+                    && $0.state != "acknowledged"
+                    && $0.state != "cancelled"
+            }
     }
 
     private var canContinue: Bool {
@@ -60,6 +65,9 @@ struct StudyDetailView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
+                    Button("查看词库", systemImage: "books.vertical") {
+                        store.send(.openVocabularyLibrary)
+                    }
                     if !item.isDiscarded {
                         Button("修改原文", systemImage: "pencil") { beginEditing() }
                             .disabled(!canEditOriginal)
@@ -389,6 +397,7 @@ struct StudyDetailView: View {
                 if !message.contentMarkdown.isEmpty {
                     let allowMessageSelection = canSelectTerms
                         && message.role == "assistant"
+                        && ["completed", "imported"].contains(message.generationStatus)
                         && message.inputVersion == item.currentInputVersion
                     MarkdownAnswer(
                         markdown: message.contentMarkdown,
@@ -470,6 +479,8 @@ struct StudyDetailView: View {
             } else if command.draft.type != .createEvent {
                 if let question = command.draft.question {
                     Text(question).font(.subheadline).textSelection(.enabled)
+                } else if let term = (command.draft.canonicalExpression ?? command.draft.surfaceText)?.nonBlank {
+                    Text("词条：\(term)").font(.subheadline).textSelection(.enabled)
                 }
                 Button("撤回这次修改", role: .destructive) { store.send(.cancelRejected(command.id)) }
             }
@@ -616,6 +627,18 @@ struct StudyDetailView: View {
         selectionNotice = nil
         if occ.id.hasPrefix("pending:") {
             let cmdID = String(occ.id.dropFirst("pending:".count))
+            if let cmd = item.commands.first(where: { $0.id == cmdID }) {
+                if cmd.state == "queued" && cmd.body == nil {
+                    store.send(.cancelQueuedOccurrence(cmdID))
+                } else {
+                    selectionNotice = "正在与 Mac 确认这条词库变更，请几秒后再点移出。"
+                    if cmd.state == "queued" {
+                        store.send(.connectAutomatically)
+                        store.send(.flush(force: true))
+                    }
+                }
+                return
+            }
             store.send(.cancelQueuedOccurrence(cmdID))
             return
         }

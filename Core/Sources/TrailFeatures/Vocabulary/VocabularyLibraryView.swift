@@ -20,6 +20,9 @@ struct VocabularyLibraryView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     filterHeader
+                    if let offlineHint = store.offlineHint, !store.items.isEmpty {
+                        offlineBanner(offlineHint)
+                    }
                     contentList
                 }
                 .frame(maxWidth: 650)
@@ -96,11 +99,43 @@ struct VocabularyLibraryView: View {
         }
     }
 
+    private func offlineBanner(_ message: String) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "wifi.exclamationmark")
+                .foregroundStyle(TrailStyle.accent)
+            Text("当前未连上 Mac（\(message)），暂展示上次缓存。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            Button("重试") { store.send(.reload) }
+                .font(.caption.weight(.semibold))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(TrailStyle.surface, in: RoundedRectangle(cornerRadius: 12))
+    }
+
     @ViewBuilder
     private var contentList: some View {
         if store.isLoading && store.items.isEmpty {
             ProgressView("正在读取词库…")
                 .frame(maxWidth: .infinity, minHeight: 120)
+        } else if store.items.isEmpty, let offlineHint = store.offlineHint {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("暂时连不上 Mac")
+                    .font(.headline)
+                    .foregroundStyle(TrailStyle.ink)
+                Text(offlineHint)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button("重新加载词库") {
+                    store.send(.reload)
+                }
+                .buttonStyle(.bordered)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .trailCard()
         } else if store.items.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 Text("词库目前为空")

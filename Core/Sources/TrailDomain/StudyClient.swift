@@ -28,6 +28,7 @@ package struct StudyClient: Sendable {
     package var cachedModelSettings: @Sendable () -> RemoteModelSettings?
     package var modelSettings: @Sendable () async throws -> RemoteModelSettings
     package var updateModelSettings: @Sendable (RemoteModelSettingsUpdate) async throws -> RemoteModelSettings
+    package var cachedKnowledgeItems: @Sendable () -> [KnowledgeItemSummary]
     package var knowledgeItems: @Sendable () async throws -> [KnowledgeItemSummary]
     package var knowledgeItemDetail: @Sendable (String) async throws -> KnowledgeItemDetail
     package var cancelQueuedCommand: @Sendable (String) async throws -> Void
@@ -69,6 +70,7 @@ package struct StudyClient: Sendable {
                 options: []
             )
         },
+        cachedKnowledgeItems: @escaping @Sendable () -> [KnowledgeItemSummary] = { [] },
         knowledgeItems: @escaping @Sendable () async throws -> [KnowledgeItemSummary] = { [] },
         knowledgeItemDetail: @escaping @Sendable (String) async throws -> KnowledgeItemDetail = { id in
             KnowledgeItemDetail(
@@ -115,6 +117,7 @@ package struct StudyClient: Sendable {
         self.cachedModelSettings = cachedModelSettings
         self.modelSettings = modelSettings
         self.updateModelSettings = updateModelSettings
+        self.cachedKnowledgeItems = cachedKnowledgeItems
         self.knowledgeItems = knowledgeItems
         self.knowledgeItemDetail = knowledgeItemDetail
         self.cancelQueuedCommand = cancelQueuedCommand
