@@ -24,6 +24,24 @@ final class WatchTransferCoordinator: NSObject, WCSessionDelegate {
         }
     }
 
+    var isDeliveringIncomingContent: Bool {
+        guard WCSession.isSupported() else { return false }
+        let session = WCSession.default
+        if session.activationState != .activated {
+            session.activate()
+            return true
+        }
+        return session.hasContentPending
+    }
+
+    func reconcileOnly(store: WatchSegmentStore) {
+        guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
+        let activeTransfers = Set(
+            WCSession.default.outstandingFileTransfers.compactMap { $0.file.metadata?["file_id"] as? String }
+        )
+        store.reconcileActiveTransfers(activeTransfers)
+    }
+
     func enqueuePending(_ segments: [WatchSegmentRecord], store: WatchSegmentStore) {
         guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
         let activeTransfers = Set(

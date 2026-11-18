@@ -2,7 +2,11 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(\.isLuminanceReduced) private var isLuminanceReduced
-    @State private var recorder = WatchRecorderController()
+    let recorder: WatchRecorderController
+
+    init(recorder: WatchRecorderController = WatchRecorderController()) {
+        self.recorder = recorder
+    }
 
     var body: some View {
         Group {

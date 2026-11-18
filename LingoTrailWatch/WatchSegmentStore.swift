@@ -1,20 +1,32 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 import Foundation
 
 final class WatchSegmentStore {
     static let maxWatchTempBytes: Int64 = 500 * 1024 * 1024
     static let minAvailableDiskBytes: Int64 = 200 * 1024 * 1024
     static let maxSingleSegmentBytes: Int64 = 16 * 1024 * 1024
+    /// Offload sealed segments even during active recording only if queued bytes exceed 50 MiB (~3 hours).
+    static let opportunisticOffloadThresholdBytes: Int64 = 50 * 1024 * 1024
 
     let directory: URL
     private let manifestURL: URL
+    private let sessionStateURL: URL
     private(set) var segments: [WatchSegmentRecord] = []
 
     init(directory: URL? = nil) throws {
         let base = directory ?? URL.applicationSupportDirectory.appending(path: "WatchRecordings", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: base,
+            withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        )
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: base.path
+        )
         self.directory = base
         self.manifestURL = base.appending(path: "manifest.json")
+        self.sessionStateURL = base.appending(path: "active_session.json")
         if FileManager.default.fileExists(atPath: manifestURL.path),
            let data = try? Data(contentsOf: manifestURL),
            let decoded = try? JSONDecoder().decode([WatchSegmentRecord].self, from: data) {
@@ -48,7 +60,22 @@ final class WatchSegmentStore {
         }
     }
 
-    func ensureCapacityForRecording(estimatedBytes: Int64 = 2 * 1024 * 1024) throws {
+    func loadSessionState() -> PersistedWatchSessionState? {
+        guard let data = try? Data(contentsOf: sessionStateURL) else { return nil }
+        return try? JSONDecoder().decode(PersistedWatchSessionState.self, from: data)
+    }
+
+    func saveSessionState(_ state: PersistedWatchSessionState?) {
+        guard let state else {
+            try? FileManager.default.removeItem(at: sessionStateURL)
+            return
+        }
+        if let data = try? JSONEncoder().encode(state) {
+            try? data.write(to: sessionStateURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
+
+    func ensureCapacityForRecording(estimatedBytes: Int64 = 12 * 1024 * 1024) throws {
         purgeAcknowledgedFiles()
         if totalStoredBytes + estimatedBytes > Self.maxWatchTempBytes {
             throw NSError(domain: "LingoTrailWatch", code: 1001, userInfo: [
@@ -68,7 +95,11 @@ final class WatchSegmentStore {
         directory.appending(path: relativePath)
     }
 
-    func partialURL(for segmentId: String) -> URL {
+    func partialCAFURL(for segmentId: String) -> URL {
+        directory.appending(path: "\(segmentId).partial.caf")
+    }
+
+    func partialLegacyM4AURL(for segmentId: String) -> URL {
         directory.appending(path: "\(segmentId).partial.m4a")
     }
 
@@ -208,26 +239,119 @@ final class WatchSegmentStore {
 
     private func recoverPartialFilesOnLaunch() throws {
         let fm = FileManager.default
-        let files = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        let initialFiles = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        for url in initialFiles where url.lastPathComponent.hasSuffix(".encoding.m4a") {
+            try? fm.removeItem(at: url)
+        }
+
+        let files = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])) ?? []
         var modified = false
         let nowMs = Int64((Date().timeIntervalSince1970 * 1000).rounded())
 
         for url in files {
             let name = url.lastPathComponent
             let segID: String
-            if name.hasSuffix(".partial.m4a") {
+            let isCAF: Bool
+            if name.hasSuffix(".partial.caf") {
+                segID = String(name.dropLast(".partial.caf".count))
+                isCAF = true
+            } else if name.hasSuffix(".partial.m4a") {
                 segID = String(name.dropLast(".partial.m4a".count))
+                isCAF = false
             } else if url.pathExtension == "partial" {
                 segID = url.deletingPathExtension().lastPathComponent
+                isCAF = false
             } else {
                 continue
             }
 
-            if let durationAndFrames = Self.probeDecodableAudio(at: url), durationAndFrames.frames > 0 {
-                let sidecar = (try? Data(contentsOf: sidecarURL(for: segID)))
-                    .flatMap { try? JSONDecoder().decode(PartialSegmentSidecar.self, from: $0) }
-                let m4aName = "\(segID).m4a"
-                let dest = directory.appending(path: m4aName)
+            let sidecar = (try? Data(contentsOf: sidecarURL(for: segID)))
+                .flatMap { try? JSONDecoder().decode(PartialSegmentSidecar.self, from: $0) }
+            let m4aName = "\(segID).m4a"
+            let dest = directory.appending(path: m4aName)
+
+            // If crash happened right after atomic `.m4a` creation before `.partial.caf` cleanup:
+            if fm.fileExists(atPath: dest.path), let existing = Self.probeDecodableAudio(at: dest), existing.frames > 0 {
+                try? fm.removeItem(at: url)
+                try? fm.removeItem(at: sidecarURL(for: segID))
+                if !segments.contains(where: { $0.id == segID }) {
+                    let (sha, bytes) = try watchSHA256File(dest)
+                    let startMs = sidecar?.startMs ?? 0
+                    let durMs = max(1, existing.durationMs)
+                    let endMs = startMs + durMs
+                    let segBookmarks = (sidecar?.bookmarksMs ?? []).filter { $0 >= (startMs - 15_000) && $0 <= (endMs + 15_000) }
+                    segments.append(WatchSegmentRecord(
+                        id: segID,
+                        sessionId: sidecar?.sessionId ?? segID,
+                        index: sidecar?.index ?? 0,
+                        startMs: startMs,
+                        endMs: endMs,
+                        durationMs: durMs,
+                        sampleCount: existing.frames,
+                        byteCount: bytes,
+                        sha256: sha,
+                        relativePath: m4aName,
+                        bookmarksMs: segBookmarks,
+                        state: .interrupted,
+                        transferFinished: false,
+                        phoneReceiptConfirmed: false,
+                        createdAtMs: sidecar?.startedAtMs ?? nowMs,
+                        lastError: "上次异常中断后已自动封盘恢复"
+                    ))
+                    modified = true
+                }
+                continue
+            }
+
+            if isCAF {
+                if let probed = Self.probeAudioLengthEvenIfZero(at: url) {
+                    if probed == 0 {
+                        // Empty header before first audio flush: silently remove rather than alarming the user.
+                        try? fm.removeItem(at: url)
+                        try? fm.removeItem(at: sidecarURL(for: segID))
+                        continue
+                    }
+                    if let recovered = try? transcodeCAFToM4A(sourceURL: url, destinationURL: dest), recovered.frames > 0 {
+                        try? fm.removeItem(at: url)
+                        try? fm.removeItem(at: sidecarURL(for: segID))
+                        let (sha, bytes) = try watchSHA256File(dest)
+                        let startMs = sidecar?.startMs ?? 0
+                        let durMs = max(1, recovered.durationMs)
+                        let endMs = startMs + durMs
+                        let segBookmarks = (sidecar?.bookmarksMs ?? []).filter { $0 >= (startMs - 15_000) && $0 <= (endMs + 15_000) }
+                        let rec = WatchSegmentRecord(
+                            id: segID,
+                            sessionId: sidecar?.sessionId ?? segID,
+                            index: sidecar?.index ?? 0,
+                            startMs: startMs,
+                            endMs: endMs,
+                            durationMs: durMs,
+                            sampleCount: recovered.frames,
+                            byteCount: bytes,
+                            sha256: sha,
+                            relativePath: m4aName,
+                            bookmarksMs: segBookmarks,
+                            state: .interrupted,
+                            transferFinished: false,
+                            phoneReceiptConfirmed: false,
+                            createdAtMs: sidecar?.startedAtMs ?? nowMs,
+                            lastError: "上次异常断电/闪退后已无损恢复音频"
+                        )
+                        segments.removeAll { $0.id == segID }
+                        segments.append(rec)
+                        // Also advance persisted session offset if this belonged to a resumable session!
+                        if let persisted = loadSessionState(), persisted.sessionId == rec.sessionId, endMs > persisted.sessionOffsetMs {
+                            var updated = persisted
+                            updated.sessionOffsetMs = endMs
+                            updated.nextSegmentIndex = max(updated.nextSegmentIndex, rec.index + 1)
+                            updated.interruptedReason = "上次异常中断后已自动恢复片段，点“继续”接着录。"
+                            saveSessionState(updated)
+                        }
+                        modified = true
+                        continue
+                    }
+                }
+            } else if let durationAndFrames = Self.probeDecodableAudio(at: url), durationAndFrames.frames > 0 {
                 try? fm.removeItem(at: dest)
                 try fm.moveItem(at: url, to: dest)
                 try? fm.removeItem(at: sidecarURL(for: segID))
@@ -257,43 +381,58 @@ final class WatchSegmentStore {
                 segments.removeAll { $0.id == segID }
                 segments.append(rec)
                 modified = true
-            } else {
-                let sidecar = (try? Data(contentsOf: sidecarURL(for: segID)))
-                    .flatMap { try? JSONDecoder().decode(PartialSegmentSidecar.self, from: $0) }
-                let byteCount = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
-                if !segments.contains(where: { $0.id == segID }) {
-                    segments.append(WatchSegmentRecord(
-                        id: segID,
-                        sessionId: sidecar?.sessionId ?? segID,
-                        index: sidecar?.index ?? 0,
-                        startMs: sidecar?.startMs ?? 0,
-                        endMs: sidecar?.startMs ?? 0,
-                        durationMs: 0,
-                        sampleCount: 0,
-                        byteCount: byteCount,
-                        sha256: "",
-                        relativePath: name,
-                        bookmarksMs: sidecar?.bookmarksMs ?? [],
-                        state: .corrupted,
-                        transferFinished: false,
-                        phoneReceiptConfirmed: false,
-                        createdAtMs: sidecar?.startedAtMs ?? nowMs,
-                        lastError: "异常中断留下的无法解码碎片"
-                    ))
-                    modified = true
-                }
+                continue
+            }
+
+            let byteCount = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+            if byteCount <= 4096 {
+                try? fm.removeItem(at: url)
+                try? fm.removeItem(at: sidecarURL(for: segID))
+                continue
+            }
+            if !segments.contains(where: { $0.id == segID }) {
+                segments.append(WatchSegmentRecord(
+                    id: segID,
+                    sessionId: sidecar?.sessionId ?? segID,
+                    index: sidecar?.index ?? 0,
+                    startMs: sidecar?.startMs ?? 0,
+                    endMs: sidecar?.startMs ?? 0,
+                    durationMs: 0,
+                    sampleCount: 0,
+                    byteCount: byteCount,
+                    sha256: "",
+                    relativePath: name,
+                    bookmarksMs: sidecar?.bookmarksMs ?? [],
+                    state: .corrupted,
+                    transferFinished: false,
+                    phoneReceiptConfirmed: false,
+                    createdAtMs: sidecar?.startedAtMs ?? nowMs,
+                    lastError: "异常中断留下的无法解码碎片"
+                ))
+                modified = true
             }
         }
-        // Clean any orphan `.partial.meta.json` whose `.partial.m4a` no longer exists.
-        for url in files where url.lastPathComponent.hasSuffix(".partial.meta.json") {
+
+        // Clean any orphan `.partial.meta.json` whose partial audio no longer exists.
+        let remainingFiles = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        for url in remainingFiles where url.lastPathComponent.hasSuffix(".partial.meta.json") {
             let segID = String(url.lastPathComponent.dropLast(".partial.meta.json".count))
-            if !fm.fileExists(atPath: partialURL(for: segID).path) {
+            if !fm.fileExists(atPath: partialCAFURL(for: segID).path)
+                && !fm.fileExists(atPath: partialLegacyM4AURL(for: segID).path) {
                 try? fm.removeItem(at: url)
             }
         }
         if modified {
             try saveManifest()
         }
+    }
+
+    private static func probeAudioLengthEvenIfZero(at url: URL) -> Int64? {
+        guard let audioFile = try? AVAudioFile(forReading: url),
+              audioFile.fileFormat.sampleRate > 0 else {
+            return nil
+        }
+        return Int64(audioFile.length)
     }
 
     private static func probeDecodableAudio(at url: URL) -> (frames: Int64, durationMs: Int64)? {
@@ -309,6 +448,6 @@ final class WatchSegmentStore {
 
     private func saveManifest() throws {
         let data = try JSONEncoder().encode(segments)
-        try data.write(to: manifestURL, options: .atomic)
+        try data.write(to: manifestURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 }

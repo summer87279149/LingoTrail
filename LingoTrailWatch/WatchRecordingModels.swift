@@ -1,7 +1,8 @@
+@preconcurrency import AVFoundation
 import CryptoKit
 import Foundation
 
-struct WatchSegmentRecord: Codable, Identifiable, Equatable, Sendable {
+nonisolated struct WatchSegmentRecord: Codable, Identifiable, Equatable, Sendable {
     enum State: String, Codable, Sendable {
         case sealed
         case interrupted
@@ -38,7 +39,15 @@ nonisolated struct PartialSegmentSidecar: Codable, Sendable {
     var bookmarksMs: [Int64]
 }
 
-enum WatchRecorderPhase: Equatable, Sendable {
+nonisolated struct PersistedWatchSessionState: Codable, Equatable, Sendable {
+    let sessionId: String
+    var sessionOffsetMs: Int64
+    var nextSegmentIndex: Int
+    var bookmarkCount: Int
+    var interruptedReason: String?
+}
+
+nonisolated enum WatchRecorderPhase: Equatable, Sendable {
     case idle
     case recording(sessionId: String)
     case paused(sessionId: String)
@@ -60,4 +69,110 @@ nonisolated func watchSHA256File(_ url: URL) throws -> (sha256: String, byteCoun
     }
     let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
     return (hex, total)
+}
+
+/// Atomically encodes a crash-safe 16 kHz Linear PCM `.caf` segment into a compact 24 kbps AAC `.m4a` file.
+nonisolated func transcodeCAFToM4A(
+    sourceURL: URL,
+    destinationURL: URL,
+    targetSampleRate: Double = 16_000.0,
+    targetBitRate: Int = 24_000
+) throws -> (frames: Int64, durationMs: Int64) {
+    let fm = FileManager.default
+    let reader = try AVAudioFile(forReading: sourceURL)
+    let totalFrames = Int64(reader.length)
+    let sourceRate = reader.fileFormat.sampleRate
+    guard totalFrames > 0, sourceRate > 0 else {
+        throw NSError(domain: "LingoTrailWatch", code: 1010, userInfo: [
+            NSLocalizedDescriptionKey: "录音片段为空，无需编码。"
+        ])
+    }
+
+    let baseName = destinationURL.deletingPathExtension().lastPathComponent
+    let tempURL = destinationURL.deletingLastPathComponent().appending(path: "\(baseName).encoding.m4a")
+    try? fm.removeItem(at: tempURL)
+
+    let aacSettings: [String: Any] = [
+        AVFormatIDKey: kAudioFormatMPEG4AAC,
+        AVSampleRateKey: targetSampleRate,
+        AVNumberOfChannelsKey: 1,
+        AVEncoderBitRateKey: targetBitRate,
+        AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue
+    ]
+
+    do {
+        let writer = try AVAudioFile(
+            forWriting: tempURL,
+            settings: aacSettings,
+            commonFormat: .pcmFormatFloat32,
+            interleaved: false
+        )
+        let readFormat = reader.processingFormat
+        guard let chunkBuffer = AVAudioPCMBuffer(pcmFormat: readFormat, frameCapacity: 65_536) else {
+            writer.close()
+            throw NSError(domain: "LingoTrailWatch", code: 1011, userInfo: [
+                NSLocalizedDescriptionKey: "无法分配封盘编码缓冲区。"
+            ])
+        }
+
+        if abs(readFormat.sampleRate - targetSampleRate) < 1.0 && readFormat.channelCount == 1 {
+            while reader.framePosition < reader.length {
+                try reader.read(into: chunkBuffer)
+                if chunkBuffer.frameLength == 0 { break }
+                try writer.write(from: chunkBuffer)
+            }
+        } else {
+            guard let targetPCM = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: targetSampleRate,
+                channels: 1,
+                interleaved: false
+            ), let converter = AVAudioConverter(from: readFormat, to: targetPCM) else {
+                writer.close()
+                throw NSError(domain: "LingoTrailWatch", code: 1012, userInfo: [
+                    NSLocalizedDescriptionKey: "无法创建封盘重采样转换器。"
+                ])
+            }
+            let ratio = targetSampleRate / max(readFormat.sampleRate, 1.0)
+            let outCap = AVAudioFrameCount((Double(65_536) * ratio).rounded(.up)) + 128
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetPCM, frameCapacity: outCap) else {
+                writer.close()
+                throw NSError(domain: "LingoTrailWatch", code: 1013, userInfo: [
+                    NSLocalizedDescriptionKey: "无法分配重采样输出缓冲区。"
+                ])
+            }
+            while reader.framePosition < reader.length {
+                try reader.read(into: chunkBuffer)
+                if chunkBuffer.frameLength == 0 { break }
+                outBuf.frameLength = 0
+                var provided = false
+                var convErr: NSError?
+                let status = converter.convert(to: outBuf, error: &convErr) { _, outStatus in
+                    if !provided {
+                        provided = true
+                        outStatus.pointee = .haveData
+                        return chunkBuffer
+                    }
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                if status == .error, let convErr {
+                    throw convErr
+                }
+                if outBuf.frameLength > 0 {
+                    try writer.write(from: outBuf)
+                }
+            }
+        }
+
+        writer.close()
+        try? fm.removeItem(at: destinationURL)
+        try fm.moveItem(at: tempURL, to: destinationURL)
+    } catch {
+        try? fm.removeItem(at: tempURL)
+        throw error
+    }
+
+    let durationMs = max(1, Int64(((Double(totalFrames) / sourceRate) * 1000.0).rounded()))
+    return (totalFrames, durationMs)
 }
