@@ -140,8 +140,10 @@ struct ModelSettingsTests {
         await store.send(.reloadModelSettings).finish()
         #expect(store.state.modelSettings?.toolbarBadgeTitle == "ChatGPT")
 
-        // Open settings sheet and switch routine study to DeepSeek
-        await store.send(.openSettings).finish()
+        // Open settings sheet and switch routine study to DeepSeek.
+        // Do not `.finish()` `.openSettings` directly because TCA PresentationReducer holds
+        // a long-lived dismiss effect open until the sheet closes or is cancelled.
+        let openTask = store.send(.openSettings)
         #expect(store.state.settings != nil)
 
         await store.send(.settings(.presented(.selectEnglish("deepseek-siri")))).finish()
@@ -162,6 +164,7 @@ struct ModelSettingsTests {
         #expect(store.state.modelSettings?.siriFollowsEnglish == true)
         #expect(store.state.modelSettings?.siri == "gemini-pro")
         #expect(updatesSent.value.count == 3)
+        await openTask.cancel()
     }
 
     @MainActor
