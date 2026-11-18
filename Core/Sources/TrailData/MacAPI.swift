@@ -18,6 +18,8 @@ struct APIError: LocalizedError {
         case (_, "vocabulary_note_too_long"): "单条词表说明不能超过 512 字节。"
         case (_, "unknown_model"): "Mac 上还没有配置这个模型，请刷新列表后再选。"
         case (_, "gateway_unavailable"): "Mac 的模型网关暂时没有响应，请稍后再试。"
+        case (404, "item_not_found"): "这个词条已不在词库中。"
+        case (404, "occurrence_not_found"): "这条词库关联已移除。"
         case (413, _): "内容超过 Mac 接受的大小。"
         case (422, _): "Mac 无法接受这次修改。"
         default: "Mac 暂时无法处理请求。"
@@ -230,6 +232,18 @@ final class MacAPI: Sendable {
 
     func deleteVocabulary(_ id: String) async throws -> [WatchVocabularyEntry] {
         try await result(VocabularyEnvelope.self, for: request("v1/vocabulary/" + id, method: "DELETE")).entries
+    }
+
+    private struct KnowledgeItemsEnvelope: Decodable {
+        let items: [KnowledgeItemSummary]
+    }
+
+    func knowledgeItems() async throws -> [KnowledgeItemSummary] {
+        try await result(KnowledgeItemsEnvelope.self, for: request("v1/items")).items
+    }
+
+    func knowledgeItemDetail(_ id: String) async throws -> KnowledgeItemDetail {
+        try await result(KnowledgeItemDetail.self, for: request("v1/items/" + id))
     }
 
     func selectTranscript(_ pending: StudyRepository.PendingWatchSelection) async throws -> SelectionReceipt {

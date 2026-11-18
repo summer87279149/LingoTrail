@@ -12,9 +12,15 @@ struct StudyDetailView: View {
     @State private var editOriginal = false
     @State private var editedOriginal = ""
     @State private var editedContext = ""
+    @State private var selectionNotice: String?
+    @FocusState private var followUpFocused: Bool
 
     private var answers: [StudyMessage] {
         item.snapshot?.messages.filter { $0.role != "system" }.sorted { $0.messageIndex < $1.messageIndex } ?? []
+    }
+
+    private var canSelectTerms: Bool {
+        item.revision != nil && !item.isDiscarded
     }
 
     private var canContinue: Bool {
@@ -27,6 +33,9 @@ struct StudyDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 sourceCard
+                if !item.isDiscarded, !item.activeOccurrences.isEmpty {
+                    addedVocabularyCard
+                }
                 if let command = item.commands.first(where: { $0.state == "needs_attention" }) {
                     rejected(command)
                 }
@@ -154,17 +163,78 @@ struct StudyDetailView: View {
             Label(sourceLabelText, systemImage: sourceIconName)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(TrailStyle.accent)
-            Text(item.latestInput.selectedText.nonBlank ?? "等待大模型识图提取原句…")
-                .font(.system(.title2, design: .serif).weight(.medium))
-                .foregroundStyle(TrailStyle.ink)
-                .textSelection(.enabled)
-                .accessibilityAddTraits(.isHeader)
+            if let currentSelected = item.latestInput.selectedText.nonBlank, canSelectTerms {
+                SelectableSourceTextView(
+                    text: currentSelected,
+                    style: .headline,
+                    onAddSelection: { selected in
+                        addFreeSelection(
+                            selected,
+                            originKind: "source_text",
+                            anchorField: "selected_text",
+                            messageId: nil
+                        )
+                    },
+                    onAskFollowUp: { selected in
+                        fillFollowUp(selected)
+                    }
+                )
+            } else {
+                Text(item.latestInput.selectedText.nonBlank ?? "等待大模型识图提取原句…")
+                    .font(.system(.title2, design: .serif).weight(.medium))
+                    .foregroundStyle(TrailStyle.ink)
+                    .textSelection(.enabled)
+                    .accessibilityAddTraits(.isHeader)
+            }
             if let context = item.latestInput.contextText {
                 DisclosureGroup("查看前后文") {
-                    Text(context).frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
+                    if canSelectTerms {
+                        SelectableSourceTextView(
+                            text: context,
+                            style: .context,
+                            onAddSelection: { selected in
+                                addFreeSelection(
+                                    selected,
+                                    originKind: "source_text",
+                                    anchorField: "context_text",
+                                    messageId: nil
+                                )
+                            },
+                            onAskFollowUp: { selected in
+                                fillFollowUp(selected)
+                            }
+                        )
+                    } else {
+                        Text(context).frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
                 }
                 .font(.subheadline)
+            }
+            if canSelectTerms {
+                Text("长按原句或下方讲解可选词“加入学习”或“追问这词”")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let notice = selectionNotice {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.caption)
+                    Text(notice)
+                        .font(.caption)
+                    Spacer()
+                    Button {
+                        selectionNotice = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .foregroundStyle(TrailStyle.accent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(TrailStyle.surface, in: RoundedRectangle(cornerRadius: 8))
             }
             if item.revision == nil {
                 if let failure = item.commands.first(where: { $0.state == "queued" && $0.lastError != nil })?.lastError {
@@ -189,6 +259,72 @@ struct StudyDetailView: View {
             } else if item.commands.contains(where: { ["queued", "sending"].contains($0.state) }) {
                 Label("有修改等待发送", systemImage: "clock")
                     .font(.subheadline).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .trailCard()
+    }
+
+    private var addedVocabularyCard: some View {
+        let occurrences = item.activeOccurrences
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("已加入词库 (\(occurrences.count))", systemImage: "character.book.closed.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(TrailStyle.accent)
+                Spacer()
+                Button {
+                    store.send(.openVocabularyLibrary)
+                } label: {
+                    Text("查看词库")
+                        .font(.caption.weight(.medium))
+                }
+            }
+            TrailFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                ForEach(occurrences) { occ in
+                    HStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 4) {
+                                Text(occ.canonicalExpression)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(TrailStyle.forest)
+                                if !occ.surfaceText.isEmpty,
+                                   occ.surfaceText.normalizedLookupKey != occ.canonicalExpression.normalizedLookupKey {
+                                    Text("(\(occ.surfaceText))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if let meaning = (occ.senseSummary ?? occ.contextualMeaning)?.nonBlank {
+                                Text(meaning)
+                                    .font(.caption)
+                                    .foregroundStyle(TrailStyle.ink.opacity(0.85))
+                                    .lineLimit(1)
+                            } else if occ.id.hasPrefix("pending:") {
+                                Text("正在还原原型并配释义…")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Button {
+                            removeOccurrence(occ)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(TrailStyle.accent.opacity(0.8))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("移出词库 \(occ.canonicalExpression)")
+                        .accessibilityIdentifier("remove-occurrence-\(occ.canonicalExpression)")
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(TrailStyle.lime.opacity(0.28), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(TrailStyle.accent.opacity(0.45), lineWidth: 1)
+                    )
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -251,8 +387,29 @@ struct StudyDetailView: View {
                     }
                 }
                 if !message.contentMarkdown.isEmpty {
-                    MarkdownAnswer(markdown: message.contentMarkdown)
-                        .textSelection(.enabled)
+                    let allowMessageSelection = canSelectTerms
+                        && message.role == "assistant"
+                        && message.inputVersion == item.currentInputVersion
+                    MarkdownAnswer(
+                        markdown: message.contentMarkdown,
+                        onAddSelection: allowMessageSelection ? { selected in
+                            addFreeSelection(
+                                selected,
+                                originKind: "assistant_suggestion",
+                                anchorField: "message",
+                                messageId: message.id
+                            )
+                        } : nil,
+                        onAskFollowUp: allowMessageSelection ? { selected in
+                            fillFollowUp(selected)
+                        } : nil
+                    )
+                }
+                if message.role == "assistant",
+                   !item.isDiscarded,
+                   message.inputVersion == item.currentInputVersion,
+                   !message.candidates.isEmpty {
+                    candidatePillsSection(for: message)
                 }
                 if message.isRunning {
                     ProgressView("正在生成讲解…").font(.subheadline)
@@ -338,9 +495,149 @@ struct StudyDetailView: View {
             LabeledContent("我要改成", value: command.draft.value == true ? "已收藏" : "未收藏")
         case .ask:
             Text(command.draft.question ?? "").textSelection(.enabled)
+        case .addOccurrence, .editOccurrence:
+            LabeledContent("词库变更", value: command.draft.canonicalExpression ?? command.draft.surfaceText ?? "移出词条")
         default:
             LabeledContent("Mac 上的状态", value: snapshot.event.status == "discarded" ? "已放弃" : "在学习列表中")
         }
+    }
+
+    @ViewBuilder
+    private func candidatePillsSection(for message: StudyMessage) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Divider()
+            Text("待点候选（点一下加入词库，不点不入库）")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TrailFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                ForEach(message.candidates) { cand in
+                    let matchedOcc = item.matchingActiveOccurrence(for: cand)
+                    let isAdded = matchedOcc != nil
+                    Button {
+                        if let occ = matchedOcc {
+                            removeOccurrence(occ)
+                        } else {
+                            addCandidate(cand, message: message)
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: isAdded ? "checkmark.circle.fill" : "plus.circle")
+                                .font(.footnote.weight(.semibold))
+                            Text(cand.canonicalExpression)
+                                .font(.subheadline.weight(isAdded ? .semibold : .medium))
+                            if let gloss = cand.shortGloss?.nonBlank {
+                                Text("· " + gloss)
+                                    .font(.caption)
+                                    .foregroundStyle(isAdded ? TrailStyle.forest.opacity(0.85) : .secondary)
+                                    .lineLimit(1)
+                            }
+                            if isAdded {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(TrailStyle.accent)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(
+                            isAdded ? TrailStyle.lime.opacity(0.35) : TrailStyle.surface,
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(
+                                    isAdded ? TrailStyle.accent : Color.secondary.opacity(0.28),
+                                    lineWidth: 1
+                                )
+                        )
+                        .foregroundStyle(isAdded ? TrailStyle.forest : TrailStyle.ink)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isAdded ? "已加入词库 \(cand.canonicalExpression)，点按移出" : "加入词库 \(cand.canonicalExpression)")
+                    .accessibilityIdentifier("candidate-pill-\(cand.canonicalExpression)")
+                }
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    private func addCandidate(_ cand: MessageCandidate, message: StudyMessage) {
+        selectionNotice = nil
+        let draft = CommandDraft(
+            type: .addOccurrence,
+            inputVersion: message.inputVersion,
+            messageId: message.id,
+            originKind: cand.originKind,
+            anchorField: cand.anchorField,
+            surfaceText: cand.surfaceText,
+            canonicalExpression: cand.canonicalExpression,
+            occurrenceKind: cand.kind,
+            senseSummary: cand.shortGloss,
+            contextualMeaning: cand.shortGloss
+        )
+        send(draft)
+    }
+
+    private func addFreeSelection(
+        _ rawText: String,
+        originKind: String,
+        anchorField: String,
+        messageId: String?
+    ) {
+        let cleaned = rawText.trimmed
+        guard !cleaned.isEmpty else { return }
+        guard cleaned.containsASCIILetter else {
+            selectionNotice = "请选择英文单词或短语加入词库（中文可点“追问这词”）。"
+            return
+        }
+        guard canSelectTerms else { return }
+        let version = item.currentInputVersion
+        let resolvedMessageID = messageId ?? answers.last(where: {
+            $0.role == "assistant"
+                && ["completed", "imported"].contains($0.generationStatus)
+                && $0.inputVersion == version
+        })?.id
+        if originKind == "assistant_suggestion" && resolvedMessageID == nil {
+            return
+        }
+        selectionNotice = "已将“\(cleaned)”加入词库（Mac 自动还原原型并配中文释义）"
+        let draft = CommandDraft(
+            type: .addOccurrence,
+            inputVersion: version,
+            messageId: resolvedMessageID,
+            originKind: originKind,
+            anchorField: anchorField,
+            surfaceText: cleaned
+        )
+        send(draft)
+    }
+
+    private func removeOccurrence(_ occ: StudyOccurrence) {
+        selectionNotice = nil
+        if occ.id.hasPrefix("pending:") {
+            let cmdID = String(occ.id.dropFirst("pending:".count))
+            store.send(.cancelQueuedOccurrence(cmdID))
+            return
+        }
+        let draft = CommandDraft(
+            type: .editOccurrence,
+            occurrenceId: occ.id,
+            itemId: occ.itemId.nonBlank,
+            senseId: occ.senseId?.nonBlank,
+            occurrenceStatus: "dismissed"
+        )
+        send(draft)
+    }
+
+    private func fillFollowUp(_ rawText: String) {
+        let word = rawText.trimmed
+        guard !word.isEmpty else { return }
+        if let existing = followUp.nonBlank {
+            followUp = "\(existing) “\(word)”"
+        } else {
+            followUp = "“\(word)” 在这里怎么理解？"
+        }
+        followUpFocused = true
     }
 
     private var bottomActions: some View {
@@ -370,6 +667,7 @@ struct StudyDetailView: View {
     private var prompt: some View {
         HStack(alignment: .bottom, spacing: 10) {
             TextField("接着问…", text: $followUp, axis: .vertical)
+                .focused($followUpFocused)
                 .lineLimit(1...4)
                 .padding(.horizontal, 12)
                 .frame(minHeight: 44)

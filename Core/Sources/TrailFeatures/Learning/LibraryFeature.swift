@@ -9,6 +9,7 @@ struct LibraryFeature {
         @Presents var capture: CaptureFeature.State?
         @Presents var watchRecordings: WatchRecordingsFeature.State?
         @Presents var settings: SettingsFeature.State?
+        @Presents var vocabularyLibrary: VocabularyLibraryFeature.State?
         var mac: MacConnection?
         var modelSettings: RemoteModelSettings?
         var studies: [LocalStudy] = []
@@ -45,11 +46,13 @@ struct LibraryFeature {
         case openCapture
         case openWatchRecordings
         case openSettings
+        case openVocabularyLibrary
         case reloadModelSettings
         case loadedModelSettings(RemoteModelSettings)
         case capture(PresentationAction<CaptureFeature.Action>)
         case watchRecordings(PresentationAction<WatchRecordingsFeature.Action>)
         case settings(PresentationAction<SettingsFeature.Action>)
+        case vocabularyLibrary(PresentationAction<VocabularyLibraryFeature.Action>)
         case flush(force: Bool)
         case flushed
         case change(String, CommandDraft)
@@ -58,6 +61,7 @@ struct LibraryFeature {
         case observe(String)
         case resolve(String, String, Int, Bool)
         case cancelRejected(String)
+        case cancelQueuedOccurrence(String)
         case shortcut(String?)
         case openSiriStudy(String)
     }
@@ -74,7 +78,7 @@ struct LibraryFeature {
         BindingReducer()
         Reduce { state, action in
             switch action {
-            case .binding, .capture(.dismiss), .watchRecordings(.dismiss), .settings(.dismiss):
+            case .binding, .capture(.dismiss), .watchRecordings(.dismiss), .settings(.dismiss), .vocabularyLibrary(.dismiss):
                 return .none
             case .clearError:
                 state.error = nil
@@ -222,6 +226,19 @@ struct LibraryFeature {
             case .openSettings:
                 state.settings = SettingsFeature.State(settings: state.modelSettings ?? study.cachedModelSettings())
                 return .none
+            case .openVocabularyLibrary:
+                state.vocabularyLibrary = VocabularyLibraryFeature.State()
+                return .none
+            case .vocabularyLibrary(.presented(.delegate(.openStudy(let eventID)))):
+                state.vocabularyLibrary = nil
+                state.showDiscarded = false
+                if state.studies.contains(where: { $0.id == eventID }) {
+                    state.pendingNavigation = nil
+                    state.navigation = [eventID]
+                } else {
+                    state.pendingNavigation = eventID
+                }
+                return .send(.refresh(eventID))
             case .settings(.presented(.delegate(.settingsChanged(let updated)))):
                 state.modelSettings = updated
                 return .none
@@ -243,7 +260,7 @@ struct LibraryFeature {
                 state.waitForShortcutSave = false
                 state.shortcutResult = error
                 return .none
-            case .capture, .watchRecordings, .settings:
+            case .capture, .watchRecordings, .settings, .vocabularyLibrary:
                 return .none
             case .flush(let force):
                 guard state.mac != nil, !state.isFlushing,
@@ -296,6 +313,8 @@ struct LibraryFeature {
                 return write { [study] in try await study.resolveConflict(command, event, revision, retry) }
             case .cancelRejected(let command):
                 return write { [study] in try await study.cancelRejected(command) }
+            case .cancelQueuedOccurrence(let command):
+                return write { [study] in try await study.cancelQueuedCommand(command) }
             case .openSiriStudy(let id):
                 state.capture = nil
                 state.showDiscarded = false
@@ -321,6 +340,7 @@ struct LibraryFeature {
         .ifLet(\.$capture, action: \.capture) { CaptureFeature() }
         .ifLet(\.$watchRecordings, action: \.watchRecordings) { WatchRecordingsFeature() }
         .ifLet(\.$settings, action: \.settings) { SettingsFeature() }
+        .ifLet(\.$vocabularyLibrary, action: \.vocabularyLibrary) { VocabularyLibraryFeature() }
     }
 
     private func write(_ operation: @escaping @Sendable () async throws -> Void) -> Effect<Action> {

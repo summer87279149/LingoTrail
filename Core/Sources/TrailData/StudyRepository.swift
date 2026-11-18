@@ -564,6 +564,13 @@ actor StudyRepository {
             """, [.text(commandID)])
     }
 
+    func cancelQueuedCommand(_ commandID: String) throws {
+        try db.execute("""
+            UPDATE outbox SET state = 'cancelled', request_body = NULL
+            WHERE command_id = ? AND state = 'queued' AND request_body IS NULL AND command_type != 'create_event'
+            """, [.text(commandID)])
+    }
+
     func applyCheckpoint(_ checkpoint: MessageCheckpoint, eventID: String) throws -> Bool {
         let current = try db.read("SELECT snapshot_json FROM local_studies WHERE id = ?", [.text(eventID)]) {
             try $0.data(0).map { try APIJSON.decode(EventSnapshot.self, from: $0) }
@@ -580,9 +587,12 @@ actor StudyRepository {
 
     func saveSnapshot(_ snapshot: EventSnapshot) throws {
         try db.transaction {
-            let previous = try db.read("SELECT snapshot_json FROM local_studies WHERE id = ?", [.text(snapshot.event.id)]) {
-                try $0.data(0).map { try APIJSON.decode(EventSnapshot.self, from: $0) }
-            }.first ?? nil
+            let existingRows = try db.read("SELECT snapshot_json, revision FROM local_studies WHERE id = ?", [.text(snapshot.event.id)]) {
+                (try $0.data(0).map { try APIJSON.decode(EventSnapshot.self, from: $0) }, $0.integer(1).map(Int.init))
+            }
+            let hasRow = !existingRows.isEmpty
+            let previous = existingRows.first?.0 ?? nil
+            let existingRevision = existingRows.first?.1 ?? nil
             guard (previous?.event.revision ?? 0) <= snapshot.event.revision else { return }
             var merged = snapshot
             if let previous {
@@ -594,10 +604,40 @@ actor StudyRepository {
                         merged.messages[index].contentRevision = local.contentRevision
                         merged.messages[index].generationStatus = local.generationStatus
                     }
+                    if merged.messages[index].candidates.isEmpty,
+                       let local = messages[incoming.id], !local.candidates.isEmpty {
+                        merged.messages[index].candidates = local.candidates
+                    }
                 }
             }
-            try db.execute("UPDATE local_studies SET snapshot_json = ?, snapshot_revision = ? WHERE id = ?",
-                           [.blob(try APIJSON.encode(merged)), .integer(Int64(merged.event.revision)), .text(merged.event.id)])
+            let nextRevision = max(existingRevision ?? 0, merged.event.revision)
+            if hasRow {
+                try db.execute("UPDATE local_studies SET revision = ?, snapshot_json = ?, snapshot_revision = ? WHERE id = ?",
+                               [.integer(Int64(nextRevision)), .blob(try APIJSON.encode(merged)),
+                                .integer(Int64(merged.event.revision)), .text(merged.event.id)])
+            } else {
+                let currentInput = merged.currentInput
+                let studyInput = StudyInput(
+                    selectedText: currentInput?.selectedText ?? "",
+                    contextText: currentInput?.contextText,
+                    sourceTitle: currentInput?.sourceTitle
+                )
+                let firstUserQuestion = merged.messages.first(where: { $0.role == "user" })?.contentMarkdown.nonBlank
+                try db.execute("""
+                    INSERT INTO local_studies (id, input_json, question, created_at_ms, revision, snapshot_revision, snapshot_json, source, mode)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, [
+                        .text(merged.event.id),
+                        .blob(try APIJSON.encode(studyInput)),
+                        SQLValue(firstUserQuestion),
+                        .integer(nowInMilliseconds()),
+                        .integer(Int64(nextRevision)),
+                        .integer(Int64(merged.event.revision)),
+                        .blob(try APIJSON.encode(merged)),
+                        SQLValue(merged.event.source),
+                        SQLValue(merged.event.mode?.rawValue)
+                    ])
+            }
             try db.execute("""
                 DELETE FROM outbox WHERE event_id = ? AND state = 'acknowledged' AND resulting_revision <= ?
                   AND acknowledged_at_ms < ?

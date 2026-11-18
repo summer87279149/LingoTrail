@@ -275,11 +275,15 @@ package enum LiveStudyClient {
             deleteWatchVocabulary: { try await service.deleteWatchVocabulary($0) },
             cachedModelSettings: { Self.readCachedModelSettings() },
             modelSettings: { try await service.modelSettings() },
-            updateModelSettings: { try await service.updateModelSettings($0) }
+            updateModelSettings: { try await service.updateModelSettings($0) },
+            knowledgeItems: { try await service.knowledgeItems() },
+            knowledgeItemDetail: { try await service.knowledgeItemDetail($0) },
+            cancelQueuedCommand: { try await service.storage().cancelQueuedCommand($0) }
         )
     }
 
     private static let modelSettingsCacheKey = "LingoTrail.CachedModelSettings.v1"
+    private static let knowledgeItemsCacheKey = "LingoTrail.CachedKnowledgeItems.v1"
 
     fileprivate static func readCachedModelSettings() -> RemoteModelSettings? {
         guard let data = UserDefaults.standard.data(forKey: modelSettingsCacheKey) else { return nil }
@@ -289,6 +293,17 @@ package enum LiveStudyClient {
     fileprivate static func writeCachedModelSettings(_ settings: RemoteModelSettings) {
         if let encoded = try? APIJSON.encode(settings) {
             UserDefaults.standard.set(encoded, forKey: modelSettingsCacheKey)
+        }
+    }
+
+    fileprivate static func readCachedKnowledgeItems() -> [KnowledgeItemSummary] {
+        guard let data = UserDefaults.standard.data(forKey: knowledgeItemsCacheKey) else { return [] }
+        return (try? APIJSON.decode([KnowledgeItemSummary].self, from: data)) ?? []
+    }
+
+    fileprivate static func writeCachedKnowledgeItems(_ items: [KnowledgeItemSummary]) {
+        if let encoded = try? APIJSON.encode(items) {
+            UserDefaults.standard.set(encoded, forKey: knowledgeItemsCacheKey)
         }
     }
 
@@ -532,6 +547,32 @@ private actor Service {
         return updated
     }
 
+    func knowledgeItems() async throws -> [KnowledgeItemSummary] {
+        if let api = try? await ensureConnectedAPI(),
+           let remote = try? await api.knowledgeItems() {
+            LiveStudyClient.writeCachedKnowledgeItems(remote)
+            return remote
+        }
+        return LiveStudyClient.readCachedKnowledgeItems()
+    }
+
+    func knowledgeItemDetail(_ id: String) async throws -> KnowledgeItemDetail {
+        let api: MacAPI
+        do {
+            api = try await ensureConnectedAPI()
+        } catch let err as URLError {
+            throw TrailError.message(Self.connectionError(err))
+        }
+        do {
+            return try await api.knowledgeItemDetail(id)
+        } catch let apiError as APIError where apiError.status == 401 {
+            UserDefaults.standard.set(false, forKey: connectedKey)
+            throw apiError
+        } catch let err as URLError {
+            throw TrailError.message(Self.connectionError(err))
+        }
+    }
+
     func selectWatchTranscript(_ draft: WatchSelectionDraft) async throws -> String {
         let store = try storage()
         let candidateID = try await store.enqueueWatchSelection(draft)
@@ -731,9 +772,17 @@ private actor Service {
             try await store.saveSnapshot(api.event(id))
             await didUpdate()
             try await api.stream(id) { checkpoint in
-                if try await store.applyCheckpoint(checkpoint, eventID: id) {
+                if !["pending", "streaming"].contains(checkpoint.generationStatus),
+                   let snapshot = try? await api.event(id) {
+                    try await store.saveSnapshot(snapshot)
+                    await didUpdate()
+                } else if try await store.applyCheckpoint(checkpoint, eventID: id) {
                     await didUpdate()
                 }
+            }
+            if !Task.isCancelled, let snapshot = try? await api.event(id) {
+                try await store.saveSnapshot(snapshot)
+                await didUpdate()
             }
         } catch let apiError as APIError where apiError.status == 401 {
             UserDefaults.standard.set(false, forKey: connectedKey)

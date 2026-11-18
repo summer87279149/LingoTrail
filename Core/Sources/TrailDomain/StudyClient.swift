@@ -28,6 +28,9 @@ package struct StudyClient: Sendable {
     package var cachedModelSettings: @Sendable () -> RemoteModelSettings?
     package var modelSettings: @Sendable () async throws -> RemoteModelSettings
     package var updateModelSettings: @Sendable (RemoteModelSettingsUpdate) async throws -> RemoteModelSettings
+    package var knowledgeItems: @Sendable () async throws -> [KnowledgeItemSummary]
+    package var knowledgeItemDetail: @Sendable (String) async throws -> KnowledgeItemDetail
+    package var cancelQueuedCommand: @Sendable (String) async throws -> Void
 
     package init(
         list: @escaping @Sendable () async throws -> [LocalStudy],
@@ -65,7 +68,25 @@ package struct StudyClient: Sendable {
                 siriFollowsEnglish: update.siri == "",
                 options: []
             )
-        }
+        },
+        knowledgeItems: @escaping @Sendable () async throws -> [KnowledgeItemSummary] = { [] },
+        knowledgeItemDetail: @escaping @Sendable (String) async throws -> KnowledgeItemDetail = { id in
+            KnowledgeItemDetail(
+                item: .init(
+                    id: id,
+                    kind: "phrase",
+                    canonicalExpression: "",
+                    normalizedKey: "",
+                    createdAtMs: 0,
+                    updatedAtMs: 0,
+                    relatedEventCount: 0,
+                    encounterCount: 0
+                ),
+                senses: [],
+                occurrences: []
+            )
+        },
+        cancelQueuedCommand: @escaping @Sendable (String) async throws -> Void = { _ in }
     ) {
         self.list = list
         self.getStudy = getStudy
@@ -94,6 +115,9 @@ package struct StudyClient: Sendable {
         self.cachedModelSettings = cachedModelSettings
         self.modelSettings = modelSettings
         self.updateModelSettings = updateModelSettings
+        self.knowledgeItems = knowledgeItems
+        self.knowledgeItemDetail = knowledgeItemDetail
+        self.cancelQueuedCommand = cancelQueuedCommand
     }
 }
 

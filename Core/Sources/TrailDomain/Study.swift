@@ -367,10 +367,37 @@ package enum CommandType: String, Codable, Sendable {
     case ask, regenerate, rate, favorite, discard, restore
     case replaceInput = "replace_input"
     case setReason = "set_reason"
+    case addOccurrence = "add_occurrence"
+    case editOccurrence = "edit_occurrence"
 }
 
 package struct CommandDraft: Codable, Sendable {
-    package init(type: CommandType, input: StudyInput? = nil, question: String? = nil, inputVersion: Int? = nil, replyToMessageId: String? = nil, usePhoto: Bool? = nil, masteryRating: Int? = nil, learningReason: LearningReason? = nil, messageId: String? = nil, value: Bool? = nil, occurredAtMs: Int64? = nil) {
+    package init(
+        type: CommandType,
+        input: StudyInput? = nil,
+        question: String? = nil,
+        inputVersion: Int? = nil,
+        replyToMessageId: String? = nil,
+        usePhoto: Bool? = nil,
+        masteryRating: Int? = nil,
+        learningReason: LearningReason? = nil,
+        messageId: String? = nil,
+        value: Bool? = nil,
+        occurredAtMs: Int64? = nil,
+        originKind: String? = nil,
+        anchorField: String? = nil,
+        surfaceText: String? = nil,
+        canonicalExpression: String? = nil,
+        occurrenceKind: String? = nil,
+        senseSummary: String? = nil,
+        contextualMeaning: String? = nil,
+        occurrenceId: String? = nil,
+        itemId: String? = nil,
+        senseId: String? = nil,
+        occurrenceStatus: String? = nil,
+        startUtf16: Int? = nil,
+        endUtf16: Int? = nil
+    ) {
         self.type = type
         self.input = input
         self.question = question
@@ -382,6 +409,19 @@ package struct CommandDraft: Codable, Sendable {
         self.messageId = messageId
         self.value = value
         self.occurredAtMs = occurredAtMs
+        self.originKind = originKind
+        self.anchorField = anchorField
+        self.surfaceText = surfaceText
+        self.canonicalExpression = canonicalExpression
+        self.occurrenceKind = occurrenceKind
+        self.senseSummary = senseSummary
+        self.contextualMeaning = contextualMeaning
+        self.occurrenceId = occurrenceId
+        self.itemId = itemId
+        self.senseId = senseId
+        self.occurrenceStatus = occurrenceStatus
+        self.startUtf16 = startUtf16
+        self.endUtf16 = endUtf16
     }
 
     package let type: CommandType
@@ -395,11 +435,29 @@ package struct CommandDraft: Codable, Sendable {
     package var messageId: String? = nil
     package var value: Bool? = nil
     package var occurredAtMs: Int64? = nil
+    package var originKind: String? = nil
+    package var anchorField: String? = nil
+    package var surfaceText: String? = nil
+    package var canonicalExpression: String? = nil
+    package var occurrenceKind: String? = nil
+    package var senseSummary: String? = nil
+    package var contextualMeaning: String? = nil
+    package var occurrenceId: String? = nil
+    package var itemId: String? = nil
+    package var senseId: String? = nil
+    package var occurrenceStatus: String? = nil
+    package var startUtf16: Int? = nil
+    package var endUtf16: Int? = nil
 
     package func validate(allowAwaitingPhotoText: Bool = false) throws {
         try input?.validate(allowAwaitingPhotoText: allowAwaitingPhotoText)
         guard (question?.utf8.count ?? 0) <= 64 * 1024 else {
             throw TrailError.message("问题太长，请缩短到 64 KiB 以内。")
+        }
+        if type == .addOccurrence {
+            guard let surf = surfaceText?.nonBlank, surf.utf8.count <= 4096 else {
+                throw TrailError.message("请先选择要加入词库的单词或短语。")
+            }
         }
     }
 }
@@ -427,6 +485,9 @@ package struct CommandEnvelope: Encodable, Sendable {
     package enum PayloadKeys: String, CodingKey {
         case originEventId, source, mode, occurredAtMs, sourceGroupId, input, question, inputVersion
         case replyToMessageId, usePhoto, masteryRating, learningReason, messageId, value
+        case originKind, anchorField, surfaceText, sourceMessageId, canonicalExpression, kind
+        case senseSummary, contextualMeaning, occurrenceId, itemId, senseId, status
+        case startUtf16, endUtf16
     }
 
     package func encode(to encoder: Encoder) throws {
@@ -467,6 +528,26 @@ package struct CommandEnvelope: Encodable, Sendable {
         case .favorite:
             try payload.encode(draft.messageId, forKey: .messageId)
             try payload.encode(draft.value, forKey: .value)
+        case .addOccurrence:
+            try payload.encode(draft.inputVersion, forKey: .inputVersion)
+            try payload.encode(draft.originKind, forKey: .originKind)
+            try payload.encode(draft.anchorField, forKey: .anchorField)
+            try payload.encode(draft.surfaceText, forKey: .surfaceText)
+            try payload.encodeIfPresent(draft.messageId, forKey: .sourceMessageId)
+            try payload.encodeIfPresent(draft.canonicalExpression, forKey: .canonicalExpression)
+            try payload.encodeIfPresent(draft.occurrenceKind, forKey: .kind)
+            try payload.encodeIfPresent(draft.senseSummary, forKey: .senseSummary)
+            try payload.encodeIfPresent(draft.contextualMeaning, forKey: .contextualMeaning)
+            try payload.encodeIfPresent(draft.itemId, forKey: .itemId)
+            try payload.encodeIfPresent(draft.senseId, forKey: .senseId)
+            try payload.encodeIfPresent(draft.startUtf16, forKey: .startUtf16)
+            try payload.encodeIfPresent(draft.endUtf16, forKey: .endUtf16)
+        case .editOccurrence:
+            try payload.encode(draft.occurrenceId, forKey: .occurrenceId)
+            try payload.encodeIfPresent(draft.itemId, forKey: .itemId)
+            try payload.encodeIfPresent(draft.senseId, forKey: .senseId)
+            try payload.encodeIfPresent(draft.contextualMeaning, forKey: .contextualMeaning)
+            try payload.encode(draft.occurrenceStatus ?? "dismissed", forKey: .status)
         case .discard, .restore:
             break
         }
@@ -495,6 +576,295 @@ package struct CommandReceipt: Codable, Sendable {
     package let inputVersion: Int?
 }
 
+package struct MessageCandidate: Codable, Equatable, Sendable, Identifiable {
+    package let index: Int
+    package let surfaceText: String
+    package let canonicalExpression: String
+    package let kind: String
+    package let shortGloss: String?
+    package let originKind: String
+    package let anchorField: String
+
+    package var id: String { "\(index):\(canonicalExpression)" }
+
+    package init(
+        index: Int,
+        surfaceText: String,
+        canonicalExpression: String,
+        kind: String,
+        shortGloss: String? = nil,
+        originKind: String,
+        anchorField: String
+    ) {
+        self.index = index
+        self.surfaceText = surfaceText
+        self.canonicalExpression = canonicalExpression
+        self.kind = kind
+        self.shortGloss = shortGloss
+        self.originKind = originKind
+        self.anchorField = anchorField
+    }
+}
+
+package struct StudyOccurrence: Codable, Identifiable, Equatable, Sendable {
+    package let id: String
+    package let inputVersion: Int
+    package let itemId: String
+    package let canonicalExpression: String
+    package let kind: String
+    package let senseId: String?
+    package let senseSummary: String?
+    package let sourceMessageId: String?
+    package let originKind: String
+    package let anchorField: String?
+    package let surfaceText: String
+    package let startUtf16: Int?
+    package let endUtf16: Int?
+    package let contextualMeaning: String?
+    package let managedBy: String
+    package var status: String
+
+    package init(
+        id: String,
+        inputVersion: Int,
+        itemId: String,
+        canonicalExpression: String,
+        kind: String,
+        senseId: String? = nil,
+        senseSummary: String? = nil,
+        sourceMessageId: String? = nil,
+        originKind: String,
+        anchorField: String? = nil,
+        surfaceText: String,
+        startUtf16: Int? = nil,
+        endUtf16: Int? = nil,
+        contextualMeaning: String? = nil,
+        managedBy: String = "user",
+        status: String = "active"
+    ) {
+        self.id = id
+        self.inputVersion = inputVersion
+        self.itemId = itemId
+        self.canonicalExpression = canonicalExpression
+        self.kind = kind
+        self.senseId = senseId
+        self.senseSummary = senseSummary
+        self.sourceMessageId = sourceMessageId
+        self.originKind = originKind
+        self.anchorField = anchorField
+        self.surfaceText = surfaceText
+        self.startUtf16 = startUtf16
+        self.endUtf16 = endUtf16
+        self.contextualMeaning = contextualMeaning
+        self.managedBy = managedBy
+        self.status = status
+    }
+}
+
+package struct KnowledgeItemSummary: Codable, Identifiable, Equatable, Sendable {
+    package let id: String
+    package let languageTag: String
+    package let kind: String
+    package let canonicalExpression: String
+    package let normalizedKey: String
+    package let createdAtMs: Int64
+    package let updatedAtMs: Int64
+    package let relatedEventCount: Int
+    package let encounterCount: Int
+    package let senseCount: Int
+    package let senseSummary: String?
+
+    package init(
+        id: String,
+        languageTag: String = "en",
+        kind: String,
+        canonicalExpression: String,
+        normalizedKey: String,
+        createdAtMs: Int64,
+        updatedAtMs: Int64,
+        relatedEventCount: Int,
+        encounterCount: Int,
+        senseCount: Int,
+        senseSummary: String? = nil
+    ) {
+        self.id = id
+        self.languageTag = languageTag
+        self.kind = kind
+        self.canonicalExpression = canonicalExpression
+        self.normalizedKey = normalizedKey
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+        self.relatedEventCount = relatedEventCount
+        self.encounterCount = encounterCount
+        self.senseCount = senseCount
+        self.senseSummary = senseSummary
+    }
+
+    package var kindTitle: String {
+        switch kind {
+        case "word": "单词"
+        case "phrase": "短语"
+        case "sentence": "句型"
+        case "grammar": "语法"
+        case "pronunciation": "发音"
+        default: kind
+        }
+    }
+}
+
+package struct KnowledgeSenseItem: Codable, Identifiable, Equatable, Sendable {
+    package let id: String
+    package let senseSummary: String
+    package let createdAtMs: Int64
+    package let updatedAtMs: Int64
+
+    package init(id: String, senseSummary: String, createdAtMs: Int64, updatedAtMs: Int64) {
+        self.id = id
+        self.senseSummary = senseSummary
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
+package struct KnowledgeOccurrenceItem: Codable, Identifiable, Equatable, Sendable {
+    package let id: String
+    package let eventId: String
+    package let inputVersion: Int
+    package let senseId: String?
+    package let senseSummary: String?
+    package let sourceMessageId: String?
+    package let originKind: String
+    package let anchorField: String?
+    package let surfaceText: String
+    package let startUtf16: Int?
+    package let endUtf16: Int?
+    package let contextualMeaning: String?
+    package let managedBy: String
+    package let source: String
+    package let eventStatus: String
+    package let occurredAtMs: Int64?
+    package let ingestKind: String
+    package let selectedText: String
+    package let contextText: String?
+
+    package init(
+        id: String,
+        eventId: String,
+        inputVersion: Int,
+        senseId: String? = nil,
+        senseSummary: String? = nil,
+        sourceMessageId: String? = nil,
+        originKind: String,
+        anchorField: String? = nil,
+        surfaceText: String,
+        startUtf16: Int? = nil,
+        endUtf16: Int? = nil,
+        contextualMeaning: String? = nil,
+        managedBy: String = "user",
+        source: String,
+        eventStatus: String = "active",
+        occurredAtMs: Int64? = nil,
+        ingestKind: String = "native",
+        selectedText: String,
+        contextText: String? = nil
+    ) {
+        self.id = id
+        self.eventId = eventId
+        self.inputVersion = inputVersion
+        self.senseId = senseId
+        self.senseSummary = senseSummary
+        self.sourceMessageId = sourceMessageId
+        self.originKind = originKind
+        self.anchorField = anchorField
+        self.surfaceText = surfaceText
+        self.startUtf16 = startUtf16
+        self.endUtf16 = endUtf16
+        self.contextualMeaning = contextualMeaning
+        self.managedBy = managedBy
+        self.source = source
+        self.eventStatus = eventStatus
+        self.occurredAtMs = occurredAtMs
+        self.ingestKind = ingestKind
+        self.selectedText = selectedText
+        self.contextText = contextText
+    }
+
+    package var sourceTitle: String {
+        switch source {
+        case "photo": "拍照"
+        case "siri": "Siri"
+        case "watch": "手表对话"
+        case "looplingo": "视频"
+        default: "历史记录"
+        }
+    }
+
+    package var originTitle: String {
+        switch originKind {
+        case "source_text": "原句"
+        case "assistant_suggestion": "讲解"
+        default: "旧词条"
+        }
+    }
+}
+
+package struct KnowledgeItemDetail: Codable, Equatable, Sendable {
+    package struct ItemHeader: Codable, Equatable, Sendable {
+        package let id: String
+        package let languageTag: String
+        package let kind: String
+        package let canonicalExpression: String
+        package let normalizedKey: String
+        package let createdAtMs: Int64
+        package let updatedAtMs: Int64
+        package let relatedEventCount: Int
+        package let encounterCount: Int
+
+        package init(
+            id: String,
+            languageTag: String = "en",
+            kind: String,
+            canonicalExpression: String,
+            normalizedKey: String,
+            createdAtMs: Int64,
+            updatedAtMs: Int64,
+            relatedEventCount: Int,
+            encounterCount: Int
+        ) {
+            self.id = id
+            self.languageTag = languageTag
+            self.kind = kind
+            self.canonicalExpression = canonicalExpression
+            self.normalizedKey = normalizedKey
+            self.createdAtMs = createdAtMs
+            self.updatedAtMs = updatedAtMs
+            self.relatedEventCount = relatedEventCount
+            self.encounterCount = encounterCount
+        }
+
+        package var kindTitle: String {
+            switch kind {
+            case "word": "单词"
+            case "phrase": "短语"
+            case "sentence": "句型"
+            case "grammar": "语法"
+            case "pronunciation": "发音"
+            default: kind
+            }
+        }
+    }
+
+    package let item: ItemHeader
+    package let senses: [KnowledgeSenseItem]
+    package let occurrences: [KnowledgeOccurrenceItem]
+
+    package init(item: ItemHeader, senses: [KnowledgeSenseItem], occurrences: [KnowledgeOccurrenceItem]) {
+        self.item = item
+        self.senses = senses
+        self.occurrences = occurrences
+    }
+}
+
 package struct EventSnapshot: Codable, Sendable {
     package struct Event: Codable, Sendable {
         package let id: String
@@ -504,6 +874,24 @@ package struct EventSnapshot: Codable, Sendable {
         package let learningReason: LearningReason?
         package let source: String?
         package let mode: StudyMode?
+
+        package init(
+            id: String,
+            revision: Int,
+            status: String,
+            masteryRating: Int,
+            learningReason: LearningReason? = nil,
+            source: String? = nil,
+            mode: StudyMode? = nil
+        ) {
+            self.id = id
+            self.revision = revision
+            self.status = status
+            self.masteryRating = masteryRating
+            self.learningReason = learningReason
+            self.source = source
+            self.mode = mode
+        }
     }
 
     package struct Input: Codable, Sendable {
@@ -511,12 +899,49 @@ package struct EventSnapshot: Codable, Sendable {
         package let selectedText: String
         package let contextText: String?
         package var sourceTitle: String? = nil
+
+        package init(
+            version: Int,
+            selectedText: String,
+            contextText: String?,
+            sourceTitle: String? = nil
+        ) {
+            self.version = version
+            self.selectedText = selectedText
+            self.contextText = contextText
+            self.sourceTitle = sourceTitle
+        }
     }
 
     package let event: Event
     package let inputs: [Input]
     package var messages: [StudyMessage]
+    package var occurrences: [StudyOccurrence]
     package var currentInput: Input? { inputs.max { $0.version < $1.version } }
+
+    package init(
+        event: Event,
+        inputs: [Input],
+        messages: [StudyMessage],
+        occurrences: [StudyOccurrence] = []
+    ) {
+        self.event = event
+        self.inputs = inputs
+        self.messages = messages
+        self.occurrences = occurrences
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case event, inputs, messages, occurrences
+    }
+
+    package init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        event = try container.decode(Event.self, forKey: .event)
+        inputs = try container.decode([Input].self, forKey: .inputs)
+        messages = try container.decode([StudyMessage].self, forKey: .messages)
+        occurrences = try container.decodeIfPresent([StudyOccurrence].self, forKey: .occurrences) ?? []
+    }
 }
 
 package struct StudyMessage: Codable, Identifiable, Sendable {
@@ -530,6 +955,7 @@ package struct StudyMessage: Codable, Identifiable, Sendable {
     package var contentMarkdown: String
     package let favoritedAtMs: Int64?
     package let errorCode: String?
+    package var candidates: [MessageCandidate]
 
     package init(
         id: String,
@@ -541,7 +967,8 @@ package struct StudyMessage: Codable, Identifiable, Sendable {
         contentRevision: Int,
         contentMarkdown: String,
         favoritedAtMs: Int64? = nil,
-        errorCode: String? = nil
+        errorCode: String? = nil,
+        candidates: [MessageCandidate] = []
     ) {
         self.id = id
         self.inputVersion = inputVersion
@@ -553,6 +980,27 @@ package struct StudyMessage: Codable, Identifiable, Sendable {
         self.contentMarkdown = contentMarkdown
         self.favoritedAtMs = favoritedAtMs
         self.errorCode = errorCode
+        self.candidates = candidates
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, inputVersion, messageIndex, role, generationInputKind, generationStatus
+        case contentRevision, contentMarkdown, favoritedAtMs, errorCode, candidates
+    }
+
+    package init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        inputVersion = try container.decode(Int.self, forKey: .inputVersion)
+        messageIndex = try container.decode(Int.self, forKey: .messageIndex)
+        role = try container.decode(String.self, forKey: .role)
+        generationInputKind = try container.decodeIfPresent(String.self, forKey: .generationInputKind)
+        generationStatus = try container.decode(String.self, forKey: .generationStatus)
+        contentRevision = try container.decode(Int.self, forKey: .contentRevision)
+        contentMarkdown = try container.decode(String.self, forKey: .contentMarkdown)
+        favoritedAtMs = try container.decodeIfPresent(Int64.self, forKey: .favoritedAtMs)
+        errorCode = try container.decodeIfPresent(String.self, forKey: .errorCode)
+        candidates = try container.decodeIfPresent([MessageCandidate].self, forKey: .candidates) ?? []
     }
 
     package var isRunning: Bool { generationStatus == "pending" || generationStatus == "streaming" }
@@ -662,6 +1110,71 @@ package struct LocalStudy: Identifiable, Sendable {
         commands.last(where: { $0.draft.type == .favorite && $0.draft.messageId == message.id })?
             .draft.value ?? (message.favoritedAtMs != nil)
     }
+
+    package var currentInputVersion: Int {
+        snapshot?.currentInput?.version ?? 1
+    }
+
+    package var activeOccurrences: [StudyOccurrence] {
+        let ver = currentInputVersion
+        let dismissedIDs = Set(
+            commands.compactMap { cmd -> String? in
+                guard cmd.draft.type == .editOccurrence,
+                      (cmd.draft.occurrenceStatus ?? "dismissed") == "dismissed",
+                      !["cancelled", "needs_attention"].contains(cmd.state) else {
+                    return nil
+                }
+                return cmd.draft.occurrenceId
+            }
+        )
+        var list = (snapshot?.occurrences ?? []).filter {
+            $0.inputVersion == ver && $0.status == "active" && !dismissedIDs.contains($0.id)
+        }
+        for cmd in commands where cmd.draft.type == .addOccurrence
+            && !["cancelled", "needs_attention"].contains(cmd.state)
+            && (cmd.draft.inputVersion ?? ver) == ver {
+            let surf = cmd.draft.surfaceText?.trimmed ?? ""
+            let canon = cmd.draft.canonicalExpression?.trimmed ?? surf
+            guard !canon.isEmpty else { continue }
+            let canonKey = canon.normalizedLookupKey
+            let surfKey = surf.normalizedLookupKey
+            let alreadyExists = list.contains {
+                $0.canonicalExpression.normalizedLookupKey == canonKey
+                    || (!surfKey.isEmpty && $0.surfaceText.normalizedLookupKey == surfKey)
+            }
+            if !alreadyExists {
+                list.append(StudyOccurrence(
+                    id: "pending:" + cmd.id,
+                    inputVersion: cmd.draft.inputVersion ?? ver,
+                    itemId: cmd.draft.itemId ?? "",
+                    canonicalExpression: canon,
+                    kind: cmd.draft.occurrenceKind ?? "phrase",
+                    senseId: cmd.draft.senseId,
+                    senseSummary: cmd.draft.senseSummary,
+                    sourceMessageId: cmd.draft.messageId,
+                    originKind: cmd.draft.originKind ?? "source_text",
+                    anchorField: cmd.draft.anchorField,
+                    surfaceText: surf,
+                    startUtf16: cmd.draft.startUtf16,
+                    endUtf16: cmd.draft.endUtf16,
+                    contextualMeaning: cmd.draft.contextualMeaning ?? cmd.draft.senseSummary,
+                    managedBy: "user",
+                    status: "active"
+                ))
+            }
+        }
+        return list
+    }
+
+    package func matchingActiveOccurrence(for candidate: MessageCandidate) -> StudyOccurrence? {
+        let ck = candidate.canonicalExpression.normalizedLookupKey
+        let sk = candidate.surfaceText.normalizedLookupKey
+        return activeOccurrences.first {
+            $0.canonicalExpression.normalizedLookupKey == ck
+                || (!sk.isEmpty && $0.surfaceText.normalizedLookupKey == sk)
+                || (!sk.isEmpty && $0.canonicalExpression.normalizedLookupKey == sk)
+        }
+    }
 }
 
 package struct QueuedCommand: Identifiable, Sendable {
@@ -708,6 +1221,16 @@ package func nowInMilliseconds() -> Int64 { Int64((Date().timeIntervalSince1970 
 extension String {
     package var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
     package var nonBlank: String? { trimmed.isEmpty ? nil : trimmed }
+    package var normalizedLookupKey: String {
+        precomposedStringWithCanonicalMapping
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .lowercased()
+    }
+    package var containsASCIILetter: Bool {
+        unicodeScalars.contains { ($0.value >= 65 && $0.value <= 90) || ($0.value >= 97 && $0.value <= 122) }
+    }
     package var containsCJKCharacters: Bool {
         unicodeScalars.contains { s in
             (0x4E00...0x9FFF).contains(s.value)

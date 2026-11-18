@@ -204,7 +204,19 @@ public struct TrailRootView: View {
                     }
                     .accessibilityIdentifier("open-watch-recordings")
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        store.send(.openVocabularyLibrary)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "books.vertical")
+                            Text("词库")
+                                .font(.subheadline)
+                        }
+                    }
+                    .accessibilityLabel("词库")
+                    .accessibilityIdentifier("open-vocabulary-library")
+
                     Button {
                         store.send(.openSettings)
                     } label: {
@@ -244,6 +256,9 @@ public struct TrailRootView: View {
         }
         .sheet(item: $store.scope(state: \.settings, action: \.settings)) { settingsStore in
             SettingsView(store: settingsStore)
+        }
+        .sheet(item: $store.scope(state: \.vocabularyLibrary, action: \.vocabularyLibrary)) { vocabStore in
+            VocabularyLibraryView(store: vocabStore)
         }
         .alert("学习记录", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.send(.clearError) } })) {
             Button("好") {}
