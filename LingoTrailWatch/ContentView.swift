@@ -1,11 +1,68 @@
 import SwiftUI
 
 struct ContentView: View {
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
     @State private var recorder = WatchRecorderController()
 
     var body: some View {
+        Group {
+            if recorder.isRecordingStealthActive {
+                stealthBlackoutView
+            } else {
+                activeControlsView
+            }
+        }
+        .background(Color.black.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .onChange(of: isLuminanceReduced, initial: true) { _, reduced in
+            recorder.updateLuminanceReduced(reduced)
+        }
+    }
+
+    private var stealthBlackoutView: some View {
+        ZStack {
+            Color.black
+                .ignoresSafeArea()
+
+            if !isLuminanceReduced {
+                VStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.red.opacity(0.30))
+                        .frame(width: 6, height: 6)
+                    Text("录音中 · 轻点唤醒")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.white.opacity(0.18))
+                }
+            }
+
+            // Support Apple Watch Double Tap hand gesture to silently bookmark without waking the screen
+            Button {
+                recorder.addBookmark(keepStealth: true)
+            } label: {
+                EmptyView()
+            }
+            .buttonStyle(.plain)
+            .opacity(0.001)
+            .frame(width: 1, height: 1)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .handGestureShortcut(.primaryAction)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            recorder.wakeControlsTemporarily()
+        }
+        .toolbar(.hidden, for: .navigationBar)
+        .persistentSystemOverlays(.hidden)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("正在省电黑屏录音，轻点唤醒控制按钮")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier("watch-stealth-screen")
+    }
+
+    private var activeControlsView: some View {
         ScrollView {
-            VStack(spacing: 10) {
+            VStack(spacing: 9) {
                 indicatorBar
 
                 switch recorder.phase {
@@ -13,11 +70,17 @@ struct ContentView: View {
                     Button {
                         recorder.startNewSession()
                     } label: {
-                        Label("开始", systemImage: "record.circle.fill")
+                        Label("开始录音", systemImage: "record.circle.fill")
                             .frame(maxWidth: .infinity)
                     }
                     .tint(.red)
+                    .handGestureShortcut(.primaryAction)
                     .accessibilityIdentifier("watch-start")
+
+                    Text("开始后自动黑屏省电 · 录完自动传手机翻成地道英语")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
 
                 case .recording:
                     HStack(spacing: 8) {
@@ -36,8 +99,19 @@ struct ContentView: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .tint(.orange)
+                        .handGestureShortcut(.primaryAction)
                         .accessibilityIdentifier("watch-bookmark")
                     }
+
+                    Button {
+                        recorder.enterStealthNow()
+                    } label: {
+                        Label("立即黑屏省电", systemImage: "moon.fill")
+                            .font(.caption)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .tint(.gray)
+                    .accessibilityIdentifier("watch-blackout")
 
                     Button(role: .destructive) {
                         recorder.stopSession()
@@ -55,6 +129,7 @@ struct ContentView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .tint(.green)
+                    .handGestureShortcut(.primaryAction)
                     .accessibilityIdentifier("watch-resume")
 
                     Button(role: .destructive) {
@@ -104,16 +179,23 @@ struct ContentView: View {
     }
 
     private var indicatorBar: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 3) {
             HStack(spacing: 6) {
                 Circle()
                     .fill(indicatorColor)
-                    .frame(width: 9, height: 9)
+                    .frame(width: 8, height: 8)
                 Text(indicatorTitle)
                     .font(.caption.weight(.semibold))
             }
-            Text(formattedDuration(recorder.elapsedMs))
-                .font(.system(.title3, design: .monospaced).weight(.semibold))
+            if recorder.phase != .idle {
+                Text(formattedDuration(recorder.elapsedMs))
+                    .font(.system(.title3, design: .monospaced).weight(.semibold))
+            }
+            if recorder.isActivelyRecording {
+                Text("几秒后自动全黑省电")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
         }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("watch-indicator")
@@ -130,7 +212,7 @@ struct ContentView: View {
 
     private var indicatorTitle: String {
         switch recorder.phase {
-        case .idle: "待机 · 未在录音"
+        case .idle: "日常对话录音"
         case .recording: "正在录音"
         case .paused: "已暂停"
         case .interrupted: "录音已中断"

@@ -1,14 +1,19 @@
 @preconcurrency import AVFoundation
 import Foundation
 import Observation
+#if canImport(WatchKit)
+import WatchKit
+#endif
 
-/// Serial background writer that converts microphone PCM buffers into 16 kHz mono 32 kbps AAC `.m4a`
+/// Serial background writer that converts microphone PCM buffers into 16 kHz mono 24 kbps AAC `.m4a`
 /// and seamlessly rotates segments at 5 minutes (300,000 ms) or 15 MiB without dropping tap samples.
 nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
     static let targetSampleRate: Double = 16_000.0
-    static let targetBitRate: Int = 32_000
+    static let targetBitRate: Int = 24_000
+    static let tapBufferFrames: AVAudioFrameCount = 16_384
     static let defaultSegmentDurationMs: Int64 = 300_000
     static let rotateSizeThresholdBytes: Int64 = 15 * 1024 * 1024
+    static let fileSizeCheckIntervalFrames: Int64 = 16_000 * 60
 
     struct SealedOutput: Sendable {
         let segmentId: String
@@ -163,7 +168,8 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
         let segDurationMs = Int64(((Double(currentSegmentOutputFrames) / Self.targetSampleRate) * 1000.0).rounded())
 
         var approxSize: Int64 = 0
-        if (currentSegmentOutputFrames % 16_000) < Int64(outBuffer.frameLength), let url = currentPartialURL {
+        if (currentSegmentOutputFrames % Self.fileSizeCheckIntervalFrames) < Int64(outBuffer.frameLength),
+           let url = currentPartialURL {
             approxSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
         }
 
@@ -204,7 +210,7 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
             AVSampleRateKey: Self.targetSampleRate,
             AVNumberOfChannelsKey: 1,
             AVEncoderBitRateKey: Self.targetBitRate,
-            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
+            AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue
         ]
         do {
             let file = try AVAudioFile(
@@ -285,18 +291,33 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
 
 @Observable
 final class WatchRecorderController {
+    static let initialAutoBlackoutDelay: TimeInterval = 3.0
+    static let wakeControlsDuration: TimeInterval = 4.5
+
     private(set) var phase: WatchRecorderPhase = .idle
     private(set) var elapsedMs: Int64 = 0
     private(set) var bookmarkCount: Int = 0
     private(set) var pendingCount: Int = 0
     private(set) var corruptedSegments: [WatchSegmentRecord] = []
+    private(set) var isBlackoutStealth: Bool = false
+    private(set) var isLuminanceReduced: Bool = false
     var statusMessage: String?
+
+    var isActivelyRecording: Bool {
+        if case .recording = phase { return true }
+        return false
+    }
+
+    var isRecordingStealthActive: Bool {
+        isActivelyRecording && isBlackoutStealth
+    }
 
     private var store: WatchSegmentStore?
     private var transfer: WatchTransferCoordinator?
     private var engine: AVAudioEngine?
     private var pipeline: SegmentAudioPipeline?
     private var timer: Timer?
+    private var autoBlackoutTask: Task<Void, Never>?
     private var sessionOffsetMs: Int64 = 0
     private var nextSegmentIndex: Int = 0
     private var isRequestingPermission = false
@@ -328,7 +349,9 @@ final class WatchRecorderController {
                     guard let self, let store = self.store else { return }
                     store.markSystemTransferFinished(id: fileID, error: err)
                     self.refreshCounts()
-                    self.transfer?.syncAwaitingReceipts(store.awaitingReceiptSegmentIDs)
+                    if !self.isActivelyRecording {
+                        self.transfer?.syncAwaitingReceipts(store.awaitingReceiptSegmentIDs)
+                    }
                 },
                 onReadyToSync: { [weak self] in
                     self?.flushTransfers()
@@ -394,6 +417,7 @@ final class WatchRecorderController {
     }
 
     deinit {
+        autoBlackoutTask?.cancel()
         if let obs = interruptionObserver {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -403,6 +427,57 @@ final class WatchRecorderController {
         if let obs = engineConfigObserver {
             NotificationCenter.default.removeObserver(obs)
         }
+    }
+
+    func updateLuminanceReduced(_ reduced: Bool) {
+        guard isLuminanceReduced != reduced else { return }
+        isLuminanceReduced = reduced
+        if reduced && isActivelyRecording {
+            isBlackoutStealth = true
+            autoBlackoutTask?.cancel()
+            autoBlackoutTask = nil
+        } else if !reduced && isActivelyRecording && !isBlackoutStealth {
+            refreshElapsedOnce()
+        }
+        updateDisplayTimerState()
+    }
+
+    func enterStealthNow() {
+        guard isActivelyRecording else { return }
+        autoBlackoutTask?.cancel()
+        autoBlackoutTask = nil
+        isBlackoutStealth = true
+        updateDisplayTimerState()
+    }
+
+    func wakeControlsTemporarily() {
+        guard isActivelyRecording else { return }
+        isBlackoutStealth = false
+        refreshElapsedOnce()
+        updateDisplayTimerState()
+        scheduleAutoBlackout(after: Self.wakeControlsDuration)
+    }
+
+    private func scheduleAutoBlackout(after delay: TimeInterval) {
+        autoBlackoutTask?.cancel()
+        guard isActivelyRecording else { return }
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["LINGOTRAIL_WATCH_DISABLE_AUTO_BLACKOUT"] == "1" {
+            return
+        }
+        #endif
+        autoBlackoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int((delay * 1000).rounded())))
+            guard !Task.isCancelled, let self, self.isActivelyRecording else { return }
+            self.isBlackoutStealth = true
+            self.updateDisplayTimerState()
+        }
+    }
+
+    private func playWatchHaptic(_ kind: WKHapticType) {
+        #if canImport(WatchKit) && !targetEnvironment(simulator)
+        WKInterfaceDevice.current().play(kind)
+        #endif
     }
 
     func startNewSession() {
@@ -420,7 +495,7 @@ final class WatchRecorderController {
         guard case .recording(let sessionId) = phase else { return }
         tearDownActiveEngine(interrupted: false)
         phase = .paused(sessionId: sessionId)
-        flushTransfers()
+        flushTransfers(allowInteractiveRadio: true)
     }
 
     func resume() {
@@ -477,22 +552,30 @@ final class WatchRecorderController {
         }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         phase = .idle
+        isBlackoutStealth = false
         sessionOffsetMs = 0
         nextSegmentIndex = 0
         elapsedMs = 0
         bookmarkCount = 0
-        flushTransfers()
+        playWatchHaptic(.stop)
+        flushTransfers(allowInteractiveRadio: true)
     }
 
-    func addBookmark() {
+    func addBookmark(keepStealth: Bool = false) {
         guard case .recording = phase, let pipeline else { return }
         let atMs = pipeline.recordBookmark()
         bookmarkCount += 1
-        statusMessage = String(format: "已打点 %.1f 秒", Double(atMs) / 1000.0)
+        playWatchHaptic(.click)
+        if !keepStealth {
+            statusMessage = String(format: "已打点 %.1f 秒", Double(atMs) / 1000.0)
+            if !isBlackoutStealth {
+                scheduleAutoBlackout(after: Self.wakeControlsDuration)
+            }
+        }
     }
 
     func manualSync() {
-        flushTransfers()
+        flushTransfers(allowInteractiveRadio: true)
     }
 
     func discardCorrupted(_ id: String) {
@@ -514,7 +597,7 @@ final class WatchRecorderController {
             tearDownActiveEngine(interrupted: true)
             phase = .interrupted(sessionId: sessionId, reason: "来电或音频打断，当前片段已封存。点“继续”恢复录音。")
             statusMessage = "录音被打断，已完成片段已安全保存。"
-            flushTransfers()
+            flushTransfers(allowInteractiveRadio: true)
         }
     }
 
@@ -553,8 +636,11 @@ final class WatchRecorderController {
                 self.simulatorWAVFile = wavFile
                 self.pipeline = pipe
                 self.phase = .recording(sessionId: sessionId)
+                self.isBlackoutStealth = false
                 startSimulatorWAVFeeder(pipe: pipe)
-                startElapsedTimer()
+                playWatchHaptic(.start)
+                updateDisplayTimerState()
+                scheduleAutoBlackout(after: Self.initialAutoBlackoutDelay)
                 return
             }
             #endif
@@ -581,7 +667,7 @@ final class WatchRecorderController {
                 }
             }
 
-            inputNode.installTap(onBus: 0, bufferSize: 4096, format: hwFormat) { buffer, _ in
+            inputNode.installTap(onBus: 0, bufferSize: SegmentAudioPipeline.tapBufferFrames, format: hwFormat) { buffer, _ in
                 pipe.append(buffer: buffer)
             }
             audioEngine.prepare()
@@ -590,8 +676,12 @@ final class WatchRecorderController {
             self.engine = audioEngine
             self.pipeline = pipe
             self.phase = .recording(sessionId: sessionId)
-            startElapsedTimer()
+            self.isBlackoutStealth = false
+            playWatchHaptic(.start)
+            updateDisplayTimerState()
+            scheduleAutoBlackout(after: Self.initialAutoBlackoutDelay)
         } catch {
+            isBlackoutStealth = false
             phase = nextSegmentIndex > 0
                 ? .interrupted(sessionId: sessionId, reason: error.localizedDescription)
                 : .idle
@@ -625,6 +715,9 @@ final class WatchRecorderController {
     #endif
 
     private func tearDownActiveEngine(interrupted: Bool) {
+        autoBlackoutTask?.cancel()
+        autoBlackoutTask = nil
+        isBlackoutStealth = false
         timer?.invalidate()
         timer = nil
         #if targetEnvironment(simulator)
@@ -692,20 +785,39 @@ final class WatchRecorderController {
         }
     }
 
-    private func startElapsedTimer() {
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+    private func refreshElapsedOnce() {
+        guard let pipe = pipeline else { return }
+        elapsedMs = pipe.currentElapsedMs()
+    }
+
+    private func updateDisplayTimerState() {
+        let shouldTick = isActivelyRecording && !isBlackoutStealth && !isLuminanceReduced
+        guard shouldTick else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        guard timer == nil else { return }
+        refreshElapsedOnce()
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, let pipe = self.pipeline else { return }
-                self.elapsedMs = pipe.currentElapsedMs()
+                guard let self, self.isActivelyRecording, !self.isBlackoutStealth, !self.isLuminanceReduced else {
+                    self?.timer?.invalidate()
+                    self?.timer = nil
+                    return
+                }
+                self.refreshElapsedOnce()
             }
         }
     }
 
-    private func flushTransfers() {
+    private func flushTransfers(allowInteractiveRadio: Bool? = nil) {
         guard let store else { return }
         transfer?.enqueuePending(store.pendingDeliverySegments, store: store)
-        transfer?.syncAwaitingReceipts(store.awaitingReceiptSegmentIDs)
+        let shouldPingReceipts = allowInteractiveRadio ?? !isActivelyRecording
+        if shouldPingReceipts {
+            transfer?.syncAwaitingReceipts(store.awaitingReceiptSegmentIDs)
+        }
         refreshCounts()
     }
 
