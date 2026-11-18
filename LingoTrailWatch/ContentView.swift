@@ -31,9 +31,9 @@ struct ContentView: View {
             if !isLuminanceReduced {
                 VStack(spacing: 6) {
                     Circle()
-                        .fill(Color.red.opacity(0.30))
+                        .fill((recorder.isSilenceDormant ? Color.orange : Color.red).opacity(0.30))
                         .frame(width: 6, height: 6)
-                    Text("录音中 · 轻点唤醒")
+                    Text(recorder.isSilenceDormant ? "静音休眠中 · 轻点唤醒" : "录音中 · 轻点唤醒")
                         .font(.system(size: 11))
                         .foregroundStyle(Color.white.opacity(0.18))
                 }
@@ -81,10 +81,24 @@ struct ContentView: View {
                     .handGestureShortcut(.primaryAction)
                     .accessibilityIdentifier("watch-start")
 
-                    Text("开始后自动黑屏省电 · 录完自动传手机翻成地道英语")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
+                    Toggle(
+                        "无人说话跳过",
+                        isOn: Binding(
+                            get: { recorder.skipSilenceEnabled },
+                            set: { recorder.setSkipSilenceEnabled($0) }
+                        )
+                    )
+                    .font(.caption2)
+                    .accessibilityIdentifier("watch-skip-silence-toggle")
+
+                    Text(
+                        recorder.skipSilenceEnabled
+                            ? "无人说话自动略过并保留前1.5秒 · 黑屏省电"
+                            : "全程连续录音 · 开始后自动黑屏省电"
+                    )
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
 
                 case .recording:
                     HStack(spacing: 8) {
@@ -124,6 +138,16 @@ struct ContentView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .accessibilityIdentifier("watch-stop")
+
+                    Toggle(
+                        "跳过静音",
+                        isOn: Binding(
+                            get: { recorder.skipSilenceEnabled },
+                            set: { recorder.setSkipSilenceEnabled($0) }
+                        )
+                    )
+                    .font(.caption2)
+                    .accessibilityIdentifier("watch-skip-silence-live-toggle")
 
                 case .paused, .interrupted:
                     Button {
@@ -194,6 +218,11 @@ struct ContentView: View {
             if recorder.phase != .idle {
                 Text(formattedDuration(recorder.elapsedMs))
                     .font(.system(.title3, design: .monospaced).weight(.semibold))
+                if recorder.skippedSilenceMs >= 1_000 {
+                    Text("已省电跳过 \(formattedDuration(recorder.skippedSilenceMs))")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
             }
             if recorder.isActivelyRecording {
                 Text("几秒后自动全黑省电")
@@ -208,7 +237,7 @@ struct ContentView: View {
     private var indicatorColor: Color {
         switch recorder.phase {
         case .idle: .gray
-        case .recording: .red
+        case .recording: recorder.isSilenceDormant ? .orange : .red
         case .paused: .orange
         case .interrupted: .yellow
         }
@@ -217,7 +246,7 @@ struct ContentView: View {
     private var indicatorTitle: String {
         switch recorder.phase {
         case .idle: "日常对话录音"
-        case .recording: "正在录音"
+        case .recording: recorder.isSilenceDormant ? "静音休眠中" : "正在录音"
         case .paused: "已暂停"
         case .interrupted: "录音已中断"
         }

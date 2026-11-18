@@ -44,6 +44,7 @@ nonisolated struct PersistedWatchSessionState: Codable, Equatable, Sendable {
     var sessionOffsetMs: Int64
     var nextSegmentIndex: Int
     var bookmarkCount: Int
+    var skippedSilenceMs: Int64?
     var interruptedReason: String?
 }
 

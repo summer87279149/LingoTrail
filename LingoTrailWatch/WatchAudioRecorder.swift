@@ -49,6 +49,12 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
         let interrupted: Bool
     }
 
+    struct ProgressSnapshot: Sendable {
+        let elapsedMs: Int64
+        let skippedSilenceMs: Int64
+        let isSilenceDormant: Bool
+    }
+
     private let queue = DispatchQueue(label: "LingoTrailWatch.AudioPipeline", qos: .userInitiated)
     private let directory: URL
     private let inputFormat: AVAudioFormat
@@ -56,9 +62,10 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
     private let converter: AVAudioConverter
     private let poolBufferCapacity: AVAudioFrameCount
     private let bufferPoolLock: OSAllocatedUnfairLock<[AVAudioPCMBuffer]>
-    private let elapsedMsLock: OSAllocatedUnfairLock<Int64>
+    private let progressLock: OSAllocatedUnfairLock<ProgressSnapshot>
     private let conversionOutputBuffer: AVAudioPCMBuffer
     private let stagingBuffer: AVAudioPCMBuffer
+    private let silenceGate: SmartSilenceGate
     private let sessionId: String
     private let maxSegmentDurationMs: Int64
     private let onSealed: @Sendable (Result<SealedOutput, Error>) -> Void
@@ -70,6 +77,7 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
     private var currentSegmentStartedAtMs: Int64 = 0
     private var segmentIndex: Int = 0
     private var sessionAccumulatedMs: Int64 = 0
+    private var sessionSkippedSilenceMs: Int64 = 0
     private var currentSegmentOutputFrames: Int64 = 0
     private var bookmarks: [Int64] = []
     private var closed = false
@@ -79,6 +87,8 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
         sessionId: String,
         initialOffsetMs: Int64,
         initialIndex: Int,
+        initialSkippedSilenceMs: Int64,
+        skipSilenceEnabled: Bool,
         inputFormat: AVAudioFormat,
         maxSegmentDurationMs: Int64 = defaultSegmentDurationMs,
         onSealed: @escaping @Sendable (Result<SealedOutput, Error>) -> Void
@@ -113,35 +123,70 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
         }
         stageBuf.frameLength = 0
 
+        let gate = SmartSilenceGate(isEnabled: skipSilenceEnabled, sampleRate: Self.targetSampleRate)
+
         self.directory = directory
         self.sessionId = sessionId
         self.sessionAccumulatedMs = initialOffsetMs
         self.segmentIndex = initialIndex
+        self.sessionSkippedSilenceMs = initialSkippedSilenceMs
         self.inputFormat = inputFormat
         self.pcm16kFormat = targetPCM
         self.converter = conv
+        self.silenceGate = gate
         self.poolBufferCapacity = poolCap
         self.bufferPoolLock = OSAllocatedUnfairLock(initialState: initialPool)
-        self.elapsedMsLock = OSAllocatedUnfairLock(initialState: initialOffsetMs)
+        self.progressLock = OSAllocatedUnfairLock(initialState: ProgressSnapshot(
+            elapsedMs: initialOffsetMs,
+            skippedSilenceMs: initialSkippedSilenceMs,
+            isSilenceDormant: gate.isDormant
+        ))
         self.conversionOutputBuffer = convOutBuf
         self.stagingBuffer = stageBuf
         self.maxSegmentDurationMs = max(1_000, maxSegmentDurationMs)
         self.onSealed = onSealed
-        try openNewSegmentFile()
+        if !skipSilenceEnabled {
+            try ensureSegmentFileOpened()
+        }
     }
 
-    func currentElapsedMs() -> Int64 {
-        elapsedMsLock.withLock { $0 }
+    func currentProgress() -> ProgressSnapshot {
+        progressLock.withLock { $0 }
+    }
+
+    func setSkipSilenceEnabled(_ enabled: Bool) {
+        queue.async { [weak self] in
+            guard let self, !self.closed else { return }
+            do {
+                try self.silenceGate.setEnabled(enabled) { preRoll in
+                    try self.appendWrittenSamples(preRoll)
+                }
+                if !enabled {
+                    try self.ensureSegmentFileOpened()
+                }
+                self.updateProgressSnapshot()
+            } catch {
+                self.sealActiveSegment(interrupted: true)
+                self.closed = true
+                self.onSealed(.failure(error))
+            }
+        }
     }
 
     func recordBookmark() -> Int64 {
-        let nowElapsed = elapsedMsLock.withLock { $0 }
-        queue.async { [weak self] in
-            guard let self, !self.closed else { return }
-            self.bookmarks.append(nowElapsed)
-            self.persistCurrentSidecar()
+        queue.sync {
+            guard !closed else { return currentProgress().elapsedMs }
+            // Wake from silence sleep and rescue the last 1.5s pre-roll so the marked moment is saved!
+            try? silenceGate.forceWake { preRoll in
+                try self.appendWrittenSamples(preRoll)
+            }
+            let currentSegMs = Int64(((Double(currentSegmentOutputFrames) / Self.targetSampleRate) * 1000.0).rounded())
+            let totalMs = sessionAccumulatedMs + currentSegMs
+            bookmarks.append(totalMs)
+            persistCurrentSidecar()
+            updateProgressSnapshot()
+            return totalMs
         }
-        return nowElapsed
     }
 
     func appendRealtimeBuffer(_ buffer: AVAudioPCMBuffer) {
@@ -175,11 +220,13 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
         }
     }
 
-    func finishAndSeal(interrupted: Bool) -> (nextOffsetMs: Int64, nextIndex: Int) {
+    func finishAndSeal(interrupted: Bool) -> (nextOffsetMs: Int64, nextIndex: Int, nextSkippedMs: Int64) {
         queue.sync {
             closed = true
+            silenceGate.discardPendingPreRollAtStop()
             sealActiveSegment(interrupted: interrupted)
-            return (sessionAccumulatedMs, segmentIndex)
+            let totalSkipped = sessionSkippedSilenceMs + silenceGate.skippedSilenceMs
+            return (sessionAccumulatedMs, segmentIndex, totalSkipped)
         }
     }
 
@@ -197,7 +244,7 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
                 recycleBuffer(pcm)
             }
         }
-        guard !closed, currentFile != nil else { return }
+        guard !closed else { return }
 
         var remainingOffset: AVAudioFrameCount = 0
         let totalInputFrames = pcm.frameLength
@@ -234,13 +281,25 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
         let approxPCMBytes = currentSegmentOutputFrames * 2
         if segDurationMs >= maxSegmentDurationMs || approxPCMBytes >= Self.rotateSizeThresholdBytes {
             sealActiveSegment(interrupted: false)
-            do {
-                try openNewSegmentFile()
-            } catch {
-                closed = true
-                onSealed(.failure(error))
+            if !silenceGate.isEnabled {
+                do {
+                    try ensureSegmentFileOpened()
+                } catch {
+                    closed = true
+                    onSealed(.failure(error))
+                }
             }
         }
+    }
+
+    private func updateProgressSnapshot() {
+        let currentSegMs = Int64(((Double(currentSegmentOutputFrames) / Self.targetSampleRate) * 1000.0).rounded())
+        let snapshot = ProgressSnapshot(
+            elapsedMs: sessionAccumulatedMs + currentSegMs,
+            skippedSilenceMs: sessionSkippedSilenceMs + silenceGate.skippedSilenceMs,
+            isSilenceDormant: silenceGate.isDormant
+        )
+        progressLock.withLock { $0 = snapshot }
     }
 
     private func convertAndStage(_ inputChunk: AVAudioPCMBuffer) -> Bool {
@@ -268,20 +327,48 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
 
         let outFrames = conversionOutputBuffer.frameLength
         guard outFrames > 0,
-              let srcPtr = conversionOutputBuffer.floatChannelData?[0],
-              let dstBase = stagingBuffer.floatChannelData?[0] else {
+              let srcPtr = conversionOutputBuffer.floatChannelData?[0] else {
             return true
         }
 
-        currentSegmentOutputFrames += Int64(outFrames)
-        let currentSegMs = Int64(((Double(currentSegmentOutputFrames) / Self.targetSampleRate) * 1000.0).rounded())
-        let updatedElapsed = sessionAccumulatedMs + currentSegMs
-        elapsedMsLock.withLock { $0 = updatedElapsed }
+        do {
+            try silenceGate.process(
+                samples: srcPtr,
+                count: Int(outFrames),
+                emitPreRoll: { preRoll in
+                    try self.appendWrittenSamples(preRoll)
+                },
+                emitLive: { live in
+                    try self.appendWrittenSamples(live)
+                },
+                onSleep: {
+                    // Flush trailing hangover audio cleanly before entering dormant flash-idle state.
+                    try self.flushStagingBuffer()
+                }
+            )
+            updateProgressSnapshot()
+            return true
+        } catch {
+            sealActiveSegment(interrupted: true)
+            closed = true
+            onSealed(.failure(NSError(domain: "LingoTrailWatch", code: 1007, userInfo: [
+                NSLocalizedDescriptionKey: "录音写入失败（\(error.localizedDescription)），已保护性封存当前片段。"
+            ])))
+            return false
+        }
+    }
 
+    private func appendWrittenSamples(_ span: UnsafeBufferPointer<Float>) throws {
+        guard !span.isEmpty, let srcPtr = span.baseAddress else { return }
+        try ensureSegmentFileOpened()
+        guard let dstBase = stagingBuffer.floatChannelData?[0] else { return }
+
+        let totalFrames = AVAudioFrameCount(span.count)
+        currentSegmentOutputFrames += Int64(totalFrames)
         var srcOffset: AVAudioFrameCount = 0
-        while srcOffset < outFrames {
+        while srcOffset < totalFrames {
             let space = stagingBuffer.frameCapacity - stagingBuffer.frameLength
-            let toCopy = min(space, outFrames - srcOffset)
+            let toCopy = min(space, totalFrames - srcOffset)
             memcpy(
                 dstBase.advanced(by: Int(stagingBuffer.frameLength)),
                 srcPtr.advanced(by: Int(srcOffset)),
@@ -291,19 +378,9 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
             srcOffset += toCopy
 
             if stagingBuffer.frameLength >= stagingBuffer.frameCapacity {
-                do {
-                    try flushStagingBuffer()
-                } catch {
-                    sealActiveSegment(interrupted: true)
-                    closed = true
-                    onSealed(.failure(NSError(domain: "LingoTrailWatch", code: 1007, userInfo: [
-                        NSLocalizedDescriptionKey: "录音写入失败（\(error.localizedDescription)），已保护性封存当前片段。"
-                    ])))
-                    return false
-                }
+                try flushStagingBuffer()
             }
         }
-        return true
     }
 
     private func flushStagingBuffer() throws {
@@ -330,7 +407,8 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
         }
     }
 
-    private func openNewSegmentFile() throws {
+    private func ensureSegmentFileOpened() throws {
+        if currentFile != nil { return }
         let segID = UUID().uuidString.lowercased()
         let partialURL = directory.appending(path: "\(segID).partial.caf")
         let sidecarURL = directory.appending(path: "\(segID).partial.meta.json")
@@ -402,7 +480,11 @@ nonisolated private final class SegmentAudioPipeline: @unchecked Sendable {
         let segBookmarks = bookmarks.filter { $0 >= (startMs - 15_000) && $0 <= (endMs + 15_000) }
         sessionAccumulatedMs = endMs
         segmentIndex += 1
-        elapsedMsLock.withLock { $0 = endMs }
+        currentSegmentId = ""
+        currentSegmentStartedAtMs = 0
+        currentSegmentOutputFrames = 0
+        stagingBuffer.frameLength = 0
+        updateProgressSnapshot()
 
         let directory = self.directory
         let sessionId = self.sessionId
@@ -472,6 +554,8 @@ nonisolated private final class AudioHardwareController: @unchecked Sendable {
         sessionId: String,
         initialOffsetMs: Int64,
         initialIndex: Int,
+        initialSkippedSilenceMs: Int64,
+        skipSilenceEnabled: Bool,
         maxSegmentDurationMs: Int64,
         onSealed: @escaping @Sendable (Result<SegmentAudioPipeline.SealedOutput, Error>) -> Void,
         completion: @escaping @Sendable (Result<(SegmentAudioPipeline, ObjectIdentifier), Error>) -> Void
@@ -500,6 +584,8 @@ nonisolated private final class AudioHardwareController: @unchecked Sendable {
                     sessionId: sessionId,
                     initialOffsetMs: initialOffsetMs,
                     initialIndex: initialIndex,
+                    initialSkippedSilenceMs: initialSkippedSilenceMs,
+                    skipSilenceEnabled: skipSilenceEnabled,
                     inputFormat: hwFormat,
                     maxSegmentDurationMs: maxSegmentDurationMs,
                     onSealed: onSealed
@@ -531,6 +617,8 @@ nonisolated private final class AudioHardwareController: @unchecked Sendable {
         sessionId: String,
         initialOffsetMs: Int64,
         initialIndex: Int,
+        initialSkippedSilenceMs: Int64,
+        skipSilenceEnabled: Bool,
         maxSegmentDurationMs: Int64,
         onSealed: @escaping @Sendable (Result<SegmentAudioPipeline.SealedOutput, Error>) -> Void,
         completion: @escaping @Sendable (Result<(SegmentAudioPipeline, AVAudioFile), Error>) -> Void
@@ -548,6 +636,8 @@ nonisolated private final class AudioHardwareController: @unchecked Sendable {
                     sessionId: sessionId,
                     initialOffsetMs: initialOffsetMs,
                     initialIndex: initialIndex,
+                    initialSkippedSilenceMs: initialSkippedSilenceMs,
+                    skipSilenceEnabled: skipSilenceEnabled,
                     inputFormat: wavFile.processingFormat,
                     maxSegmentDurationMs: maxSegmentDurationMs,
                     onSealed: onSealed
@@ -566,7 +656,7 @@ nonisolated private final class AudioHardwareController: @unchecked Sendable {
         interrupted: Bool,
         deactivateSession: Bool,
         notifyOthers: Bool,
-        completion: (@Sendable ((nextOffsetMs: Int64, nextIndex: Int)?) -> Void)? = nil
+        completion: (@Sendable ((nextOffsetMs: Int64, nextIndex: Int, nextSkippedMs: Int64)?) -> Void)? = nil
     ) {
         controlQueue.async {
             self.activeGeneration = max(self.activeGeneration, invalidateGeneration)
@@ -584,14 +674,14 @@ nonisolated private final class AudioHardwareController: @unchecked Sendable {
         interrupted: Bool,
         deactivateSession: Bool,
         notifyOthers: Bool
-    ) -> (nextOffsetMs: Int64, nextIndex: Int)? {
+    ) -> (nextOffsetMs: Int64, nextIndex: Int, nextSkippedMs: Int64)? {
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             if engine.isRunning {
                 engine.stop()
             }
         }
-        var nextState: (nextOffsetMs: Int64, nextIndex: Int)?
+        var nextState: (nextOffsetMs: Int64, nextIndex: Int, nextSkippedMs: Int64)?
         if let pipeline {
             nextState = pipeline.finishAndSeal(interrupted: interrupted)
         }
@@ -612,8 +702,14 @@ final class WatchRecorderController {
     static let initialAutoBlackoutDelay: TimeInterval = 3.0
     static let wakeControlsDuration: TimeInterval = 4.5
 
+    private static let logger = Logger(subsystem: "app.pear1608.rain3254.watchkitapp", category: "recorder")
+    private static let skipSilenceDefaultsKey = "LingoTrailWatch.SkipSilenceEnabled.v1"
+
     private(set) var phase: WatchRecorderPhase = .idle
     private(set) var elapsedMs: Int64 = 0
+    private(set) var skippedSilenceMs: Int64 = 0
+    private(set) var isSilenceDormant: Bool = false
+    private(set) var skipSilenceEnabled: Bool = true
     private(set) var bookmarkCount: Int = 0
     private(set) var pendingCount: Int = 0
     private(set) var corruptedSegments: [WatchSegmentRecord] = []
@@ -652,6 +748,17 @@ final class WatchRecorderController {
     #endif
 
     init() {
+        if UserDefaults.standard.object(forKey: Self.skipSilenceDefaultsKey) != nil {
+            self.skipSilenceEnabled = UserDefaults.standard.bool(forKey: Self.skipSilenceDefaultsKey)
+        } else {
+            self.skipSilenceEnabled = true
+        }
+        #if targetEnvironment(simulator)
+        if let envSkip = ProcessInfo.processInfo.environment["LINGOTRAIL_WATCH_SIM_SKIP_SILENCE"] {
+            self.skipSilenceEnabled = (envSkip != "0" && envSkip.lowercased() != "false")
+        }
+        #endif
+
         do {
             let segmentStore = try WatchSegmentStore()
             self.store = segmentStore
@@ -660,6 +767,7 @@ final class WatchRecorderController {
                 self.nextSegmentIndex = restored.nextSegmentIndex
                 self.bookmarkCount = restored.bookmarkCount
                 self.elapsedMs = restored.sessionOffsetMs
+                self.skippedSilenceMs = restored.skippedSilenceMs ?? 0
                 if let reason = restored.interruptedReason {
                     self.phase = .interrupted(sessionId: restored.sessionId, reason: reason)
                     self.statusMessage = reason
@@ -748,18 +856,49 @@ final class WatchRecorderController {
 
         #if targetEnvironment(simulator)
         Self.activeSimController = self
-        CFNotificationCenterAddObserver(
-            CFNotificationCenterGetDarwinNotifyCenter(),
-            nil,
-            { _, _, _, _, _ in
-                Task { @MainActor in
-                    WatchRecorderController.activeSimController?.simulateIncomingCallInterruption()
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let simCallback: CFNotificationCallback = { _, _, name, _, _ in
+            let raw = (name?.rawValue as String?) ?? ""
+            Task { @MainActor in
+                guard let ctrl = WatchRecorderController.activeSimController else { return }
+                switch raw {
+                case "com.lingotrail.watch.sim.interrupt":
+                    ctrl.simulateIncomingCallInterruption()
+                case "com.lingotrail.watch.sim.start":
+                    ctrl.startNewSession()
+                case "com.lingotrail.watch.sim.stop":
+                    ctrl.stopSession()
+                case "com.lingotrail.watch.sim.pause":
+                    ctrl.pause()
+                case "com.lingotrail.watch.sim.resume":
+                    ctrl.resume()
+                case "com.lingotrail.watch.sim.bookmark":
+                    ctrl.addBookmark()
+                case "com.lingotrail.watch.sim.toggleSkip":
+                    ctrl.setSkipSilenceEnabled(!ctrl.skipSilenceEnabled)
+                default:
+                    break
                 }
-            },
-            "com.lingotrail.watch.sim.interrupt" as CFString,
-            nil,
-            .deliverImmediately
-        )
+            }
+        }
+        for eventName in [
+            "com.lingotrail.watch.sim.interrupt",
+            "com.lingotrail.watch.sim.start",
+            "com.lingotrail.watch.sim.stop",
+            "com.lingotrail.watch.sim.pause",
+            "com.lingotrail.watch.sim.resume",
+            "com.lingotrail.watch.sim.bookmark",
+            "com.lingotrail.watch.sim.toggleSkip"
+        ] {
+            CFNotificationCenterAddObserver(
+                center,
+                nil,
+                simCallback,
+                eventName as CFString,
+                nil,
+                .deliverImmediately
+            )
+        }
         #endif
     }
 
@@ -794,13 +933,19 @@ final class WatchRecorderController {
     }
 
     func updateLuminanceReduced(_ reduced: Bool) {
-        guard isLuminanceReduced != reduced else { return }
-        isLuminanceReduced = reduced
-        if reduced && isActivelyRecording {
+        #if targetEnvironment(simulator)
+        let effectiveReduced = (ProcessInfo.processInfo.environment["LINGOTRAIL_WATCH_SIM_FORCE_AWAKE"] == "1") ? false : reduced
+        #else
+        let effectiveReduced = reduced
+        #endif
+        Self.logger.debug("luminance reduced=\(effectiveReduced, privacy: .public) active=\(self.isActivelyRecording, privacy: .public)")
+        guard isLuminanceReduced != effectiveReduced else { return }
+        isLuminanceReduced = effectiveReduced
+        if effectiveReduced && isActivelyRecording {
             isBlackoutStealth = true
             autoBlackoutTask?.cancel()
             autoBlackoutTask = nil
-        } else if !reduced && isActivelyRecording && !isBlackoutStealth {
+        } else if !effectiveReduced && isActivelyRecording && !isBlackoutStealth {
             refreshElapsedOnce()
         }
         updateDisplayTimerState()
@@ -810,6 +955,7 @@ final class WatchRecorderController {
         guard isActivelyRecording else { return }
         autoBlackoutTask?.cancel()
         autoBlackoutTask = nil
+        refreshElapsedOnce()
         isBlackoutStealth = true
         updateDisplayTimerState()
     }
@@ -833,6 +979,7 @@ final class WatchRecorderController {
         autoBlackoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(Int((delay * 1000).rounded())))
             guard !Task.isCancelled, let self, self.isActivelyRecording else { return }
+            self.refreshElapsedOnce()
             self.isBlackoutStealth = true
             self.updateDisplayTimerState()
         }
@@ -844,6 +991,16 @@ final class WatchRecorderController {
         #endif
     }
 
+    func setSkipSilenceEnabled(_ enabled: Bool) {
+        skipSilenceEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.skipSilenceDefaultsKey)
+        pipeline?.setSkipSilenceEnabled(enabled)
+        if !enabled {
+            isSilenceDormant = false
+        }
+        refreshElapsedOnce()
+    }
+
     func startNewSession() {
         guard !isRequestingPermission else { return }
         statusMessage = nil
@@ -852,6 +1009,8 @@ final class WatchRecorderController {
         nextSegmentIndex = 0
         bookmarkCount = 0
         elapsedMs = 0
+        skippedSilenceMs = 0
+        isSilenceDormant = false
         store?.saveSessionState(nil)
         requestPermissionAndCapture(sessionId: newSessionID)
     }
@@ -926,6 +1085,7 @@ final class WatchRecorderController {
 
         phase = .idle
         isBlackoutStealth = false
+        isSilenceDormant = false
         store?.saveSessionState(nil)
         playWatchHaptic(.stop)
 
@@ -939,7 +1099,9 @@ final class WatchRecorderController {
                 self.sessionOffsetMs = 0
                 self.nextSegmentIndex = 0
                 self.elapsedMs = 0
+                self.skippedSilenceMs = 0
                 self.bookmarkCount = 0
+                self.isSilenceDormant = false
                 self.flushTransfers(allowInteractiveRadio: true)
             }
         } else {
@@ -948,7 +1110,9 @@ final class WatchRecorderController {
             sessionOffsetMs = 0
             nextSegmentIndex = 0
             elapsedMs = 0
+            skippedSilenceMs = 0
             bookmarkCount = 0
+            isSilenceDormant = false
             hardware.stopCapture(
                 invalidateGeneration: gen,
                 interrupted: false,
@@ -966,6 +1130,7 @@ final class WatchRecorderController {
         guard case .recording = phase, let pipeline else { return }
         let atMs = pipeline.recordBookmark()
         bookmarkCount += 1
+        refreshElapsedOnce()
         playWatchHaptic(.click)
         if !keepStealth {
             statusMessage = String(format: "已打点 %.1f 秒", Double(atMs) / 1000.0)
@@ -1052,7 +1217,7 @@ final class WatchRecorderController {
 
         self.phase = .recording(sessionId: sessionId)
         if !isRouteRecovery {
-            self.isBlackoutStealth = false
+            self.isBlackoutStealth = self.isLuminanceReduced
         }
         // Save resumable session metadata so crash recovery knows the active session context
         store.saveSessionState(PersistedWatchSessionState(
@@ -1060,6 +1225,7 @@ final class WatchRecorderController {
             sessionOffsetMs: sessionOffsetMs,
             nextSegmentIndex: nextSegmentIndex,
             bookmarkCount: bookmarkCount,
+            skippedSilenceMs: skippedSilenceMs,
             interruptedReason: "上次录音异常中断，点“继续”恢复录音。"
         ))
 
@@ -1079,6 +1245,8 @@ final class WatchRecorderController {
                 sessionId: sessionId,
                 initialOffsetMs: sessionOffsetMs,
                 initialIndex: nextSegmentIndex,
+                initialSkippedSilenceMs: skippedSilenceMs,
+                skipSilenceEnabled: skipSilenceEnabled,
                 maxSegmentDurationMs: segLimitMs,
                 onSealed: onSealedCallback
             ) { [weak self] res in
@@ -1088,6 +1256,7 @@ final class WatchRecorderController {
                     case .success(let (pipe, wavFile)):
                         self.simulatorWAVFile = wavFile
                         self.pipeline = pipe
+                        self.refreshElapsedOnce()
                         self.startSimulatorWAVFeeder(pipe: pipe)
                         if !isRouteRecovery {
                             self.playWatchHaptic(.start)
@@ -1109,6 +1278,8 @@ final class WatchRecorderController {
             sessionId: sessionId,
             initialOffsetMs: sessionOffsetMs,
             initialIndex: nextSegmentIndex,
+            initialSkippedSilenceMs: skippedSilenceMs,
+            skipSilenceEnabled: skipSilenceEnabled,
             maxSegmentDurationMs: segLimitMs,
             onSealed: onSealedCallback
         ) { [weak self] res in
@@ -1118,6 +1289,7 @@ final class WatchRecorderController {
                 case .success(let (pipe, engineID)):
                     self.pipeline = pipe
                     self.activeEngineID = engineID
+                    self.refreshElapsedOnce()
                     if !isRouteRecovery {
                         self.playWatchHaptic(.start)
                         self.scheduleAutoBlackout(after: Self.initialAutoBlackoutDelay)
@@ -1132,6 +1304,7 @@ final class WatchRecorderController {
 
     private func handleStartCaptureFailure(sessionId: String, error: Error) {
         isBlackoutStealth = false
+        isSilenceDormant = false
         updateDisplayTimerState()
         if nextSegmentIndex > 0 || sessionOffsetMs > 0 {
             phase = .interrupted(sessionId: sessionId, reason: error.localizedDescription)
@@ -1185,8 +1358,11 @@ final class WatchRecorderController {
         simulatorWAVFile = nil
         #endif
         if let pipe = pipeline {
-            elapsedMs = pipe.currentElapsedMs()
+            let snap = pipe.currentProgress()
+            elapsedMs = snap.elapsedMs
+            skippedSilenceMs = snap.skippedSilenceMs
         }
+        isSilenceDormant = false
         pipeline = nil
         activeEngineID = nil
 
@@ -1205,8 +1381,10 @@ final class WatchRecorderController {
                     self.nextSegmentIndex = next.nextIndex
                     if self.phase != .idle {
                         self.elapsedMs = next.nextOffsetMs
+                        self.skippedSilenceMs = next.nextSkippedMs
                     }
                 }
+                self.isSilenceDormant = false
                 afterStop?()
             }
         }
@@ -1221,6 +1399,7 @@ final class WatchRecorderController {
                 sessionOffsetMs: sessionOffsetMs,
                 nextSegmentIndex: nextSegmentIndex,
                 bookmarkCount: bookmarkCount,
+                skippedSilenceMs: skippedSilenceMs,
                 interruptedReason: nil
             ))
         case .interrupted(let sessionId, let reason):
@@ -1229,6 +1408,7 @@ final class WatchRecorderController {
                 sessionOffsetMs: sessionOffsetMs,
                 nextSegmentIndex: nextSegmentIndex,
                 bookmarkCount: bookmarkCount,
+                skippedSilenceMs: skippedSilenceMs,
                 interruptedReason: reason
             ))
         case .recording(let sessionId):
@@ -1237,6 +1417,7 @@ final class WatchRecorderController {
                 sessionOffsetMs: sessionOffsetMs,
                 nextSegmentIndex: nextSegmentIndex,
                 bookmarkCount: bookmarkCount,
+                skippedSilenceMs: skippedSilenceMs,
                 interruptedReason: "上次录音异常中断，点“继续”恢复录音。"
             ))
         case .idle:
@@ -1311,11 +1492,16 @@ final class WatchRecorderController {
 
     private func refreshElapsedOnce() {
         guard let pipe = pipeline else { return }
-        elapsedMs = pipe.currentElapsedMs()
+        let snap = pipe.currentProgress()
+        elapsedMs = snap.elapsedMs
+        skippedSilenceMs = snap.skippedSilenceMs
+        isSilenceDormant = snap.isSilenceDormant
+        Self.logger.debug("progress elapsedMs=\(snap.elapsedMs, privacy: .public) skippedMs=\(snap.skippedSilenceMs, privacy: .public) dormant=\(snap.isSilenceDormant, privacy: .public)")
     }
 
     private func updateDisplayTimerState() {
         let shouldTick = isActivelyRecording && !isBlackoutStealth && !isLuminanceReduced
+        Self.logger.debug("updateDisplayTimerState shouldTick=\(shouldTick, privacy: .public) stealth=\(self.isBlackoutStealth, privacy: .public) reduced=\(self.isLuminanceReduced, privacy: .public)")
         guard shouldTick else {
             timer?.invalidate()
             timer = nil
