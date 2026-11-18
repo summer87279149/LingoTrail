@@ -2,6 +2,7 @@ import Foundation
 
 package struct StudyClient: Sendable {
     package var list: @Sendable () async throws -> [LocalStudy]
+    package var getStudy: @Sendable (String) async throws -> LocalStudy?
     package var submit: @Sendable (StudyInput, Data?, String?) async throws -> String
     package var enqueue: @Sendable (CommandDraft, String, Int?) async throws -> Void
     package var supplyOriginal: @Sendable (String, StudyInput) async throws -> Void
@@ -18,6 +19,7 @@ package struct StudyClient: Sendable {
     package var watchTranscript: @Sendable (String) async throws -> WatchTranscriptDocument
     package var selectWatchTranscript: @Sendable (WatchSelectionDraft) async throws -> String
     package var hasDueWatchWork: @Sendable () async throws -> Bool
+    package var nextRetryDelayMs: @Sendable () async throws -> Int64?
     package var retryWatchTranscription: @Sendable (String) async throws -> Void
     package var retranslateWatchTranscript: @Sendable (String) async throws -> Void
     package var watchVocabulary: @Sendable () async throws -> [WatchVocabularyEntry]
@@ -26,6 +28,7 @@ package struct StudyClient: Sendable {
 
     package init(
         list: @escaping @Sendable () async throws -> [LocalStudy],
+        getStudy: @escaping @Sendable (String) async throws -> LocalStudy? = { _ in nil },
         submit: @escaping @Sendable (StudyInput, Data?, String?) async throws -> String,
         enqueue: @escaping @Sendable (CommandDraft, String, Int?) async throws -> Void,
         supplyOriginal: @escaping @Sendable (String, StudyInput) async throws -> Void,
@@ -42,6 +45,7 @@ package struct StudyClient: Sendable {
         watchTranscript: @escaping @Sendable (String) async throws -> WatchTranscriptDocument,
         selectWatchTranscript: @escaping @Sendable (WatchSelectionDraft) async throws -> String,
         hasDueWatchWork: @escaping @Sendable () async throws -> Bool = { false },
+        nextRetryDelayMs: @escaping @Sendable () async throws -> Int64? = { nil },
         retryWatchTranscription: @escaping @Sendable (String) async throws -> Void = { _ in },
         retranslateWatchTranscript: @escaping @Sendable (String) async throws -> Void = { _ in },
         watchVocabulary: @escaping @Sendable () async throws -> [WatchVocabularyEntry] = { [] },
@@ -49,6 +53,7 @@ package struct StudyClient: Sendable {
         deleteWatchVocabulary: @escaping @Sendable (String) async throws -> [WatchVocabularyEntry] = { _ in [] }
     ) {
         self.list = list
+        self.getStudy = getStudy
         self.submit = submit
         self.enqueue = enqueue
         self.supplyOriginal = supplyOriginal
@@ -65,6 +70,7 @@ package struct StudyClient: Sendable {
         self.watchTranscript = watchTranscript
         self.selectWatchTranscript = selectWatchTranscript
         self.hasDueWatchWork = hasDueWatchWork
+        self.nextRetryDelayMs = nextRetryDelayMs
         self.retryWatchTranscription = retryWatchTranscription
         self.retranslateWatchTranscript = retranslateWatchTranscript
         self.watchVocabulary = watchVocabulary

@@ -531,6 +531,30 @@ package struct StudyMessage: Codable, Identifiable, Sendable {
     package let favoritedAtMs: Int64?
     package let errorCode: String?
 
+    package init(
+        id: String,
+        inputVersion: Int,
+        messageIndex: Int,
+        role: String,
+        generationInputKind: String? = nil,
+        generationStatus: String,
+        contentRevision: Int,
+        contentMarkdown: String,
+        favoritedAtMs: Int64? = nil,
+        errorCode: String? = nil
+    ) {
+        self.id = id
+        self.inputVersion = inputVersion
+        self.messageIndex = messageIndex
+        self.role = role
+        self.generationInputKind = generationInputKind
+        self.generationStatus = generationStatus
+        self.contentRevision = contentRevision
+        self.contentMarkdown = contentMarkdown
+        self.favoritedAtMs = favoritedAtMs
+        self.errorCode = errorCode
+    }
+
     package var isRunning: Bool { generationStatus == "pending" || generationStatus == "streaming" }
     package var canFavorite: Bool { role == "assistant" && ["completed", "imported"].contains(generationStatus) }
 }
@@ -540,6 +564,18 @@ package struct MessageCheckpoint: Decodable, Sendable {
     package let contentRevision: Int
     package let generationStatus: String
     package let contentMarkdown: String
+
+    package init(
+        messageId: String,
+        contentRevision: Int,
+        generationStatus: String,
+        contentMarkdown: String
+    ) {
+        self.messageId = messageId
+        self.contentRevision = contentRevision
+        self.generationStatus = generationStatus
+        self.contentMarkdown = contentMarkdown
+    }
 }
 
 package struct LocalStudy: Identifiable, Sendable {

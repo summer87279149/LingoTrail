@@ -170,7 +170,7 @@ struct WatchRecordingsView: View {
 
                     Spacer(minLength: 8)
 
-                    if store.isLoadingTranscript {
+                    if store.loadingTranscriptFileId == rec.fileId {
                         ProgressView()
                     } else if rec.canOpenTranscript {
                         Image(systemName: "chevron.forward")
@@ -258,7 +258,7 @@ struct WatchRecordingsView: View {
                 .accessibilityIdentifier("bookmarked-units-section")
             }
 
-            VStack(alignment: .leading, spacing: 10) {
+            LazyVStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("整段生活对话（两行对照 · 点句子可选中）")
                         .font(.subheadline.weight(.semibold))

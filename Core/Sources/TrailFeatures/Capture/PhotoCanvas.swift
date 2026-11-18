@@ -7,54 +7,60 @@ struct PhotoCanvas: View {
     let selection: PhotoSelection?
     let onSelect: (Int, Int) -> Void
     @State private var dragOrigin: Int?
+    @State private var cachedImage: UIImage?
 
     var body: some View {
-        if let image = UIImage(data: photo.jpeg) {
-            Image(uiImage: image)
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .overlay {
-                    GeometryReader { geometry in
-                        let size = geometry.size
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .overlay {
-                                if let range = selection?.wordRange {
-                                    ForEach(Array(range), id: \.self) { index in
-                                        let box = photo.words[index].box.rect
-                                        RoundedRectangle(cornerRadius: 3)
-                                            .fill(TrailStyle.lime.opacity(0.42))
-                                            .strokeBorder(TrailStyle.forest, lineWidth: 1.5)
-                                            .frame(width: max(0, box.width * size.width + 4),
-                                                   height: max(0, box.height * size.height + 4))
-                                            .position(x: box.midX * size.width, y: box.midY * size.height)
-                                    }
-                                }
-                            }
-                            .gesture(SpatialTapGesture().onEnded { value in
-                                if let index = index(at: value.location, size: size) { onSelect(index, index) }
-                            }.simultaneously(with:
-                                DragGesture(minimumDistance: 8)
-                                    .onChanged { value in
-                                        if dragOrigin == nil { dragOrigin = index(at: value.startLocation, size: size) }
-                                        if let dragOrigin, let end = index(at: value.location, size: size) {
-                                            onSelect(dragOrigin, end)
+        Group {
+            if let image = cachedImage {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .overlay {
+                        GeometryReader { geometry in
+                            let size = geometry.size
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .overlay {
+                                    if let range = selection?.wordRange {
+                                        ForEach(Array(range), id: \.self) { index in
+                                            let box = photo.words[index].box.rect
+                                            RoundedRectangle(cornerRadius: 3)
+                                                .fill(TrailStyle.lime.opacity(0.42))
+                                                .strokeBorder(TrailStyle.forest, lineWidth: 1.5)
+                                                .frame(width: max(0, box.width * size.width + 4),
+                                                       height: max(0, box.height * size.height + 4))
+                                                .position(x: box.midX * size.width, y: box.midY * size.height)
                                         }
                                     }
-                                    .onEnded { _ in dragOrigin = nil }
-                            ))
+                                }
+                                .gesture(SpatialTapGesture().onEnded { value in
+                                    if let index = index(at: value.location, size: size) { onSelect(index, index) }
+                                }.simultaneously(with:
+                                    DragGesture(minimumDistance: 8)
+                                        .onChanged { value in
+                                            if dragOrigin == nil { dragOrigin = index(at: value.startLocation, size: size) }
+                                            if let dragOrigin, let end = index(at: value.location, size: size) {
+                                                onSelect(dragOrigin, end)
+                                            }
+                                        }
+                                        .onEnded { _ in dragOrigin = nil }
+                                ))
+                        }
                     }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 13))
-                .accessibilityLabel("已选照片")
-                .accessibilityHint("可用下方识别结果选择文字")
+                    .clipShape(RoundedRectangle(cornerRadius: 13))
+                    .accessibilityLabel("已选照片")
+                    .accessibilityHint("可用下方识别结果选择文字")
+            }
+        }
+        .onChange(of: photo.jpeg, initial: true) { _, newJPEG in
+            cachedImage = UIImage(data: newJPEG)
         }
     }
 
     private func index(at location: CGPoint, size: CGSize) -> Int? {
         guard size.width > 0, size.height > 0 else { return nil }
         return selection?.word(at: CGPoint(x: location.x / size.width, y: location.y / size.height),
-                               tolerance: CGSize(width: 12 / size.width, height: 12 / size.height))
+                              tolerance: CGSize(width: 12 / size.width, height: 12 / size.height))
     }
 }
 
@@ -63,13 +69,14 @@ struct CropPhotoView: View {
     let jpeg: Data
     let crop: (CGRect) -> Void
     @State private var rect: CGRect?
+    @State private var cachedImage: UIImage?
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 16) {
                 Text("在照片上拖出要识别的范围")
                     .font(.subheadline)
-                if let image = UIImage(data: jpeg) {
+                if let image = cachedImage {
                     Image(uiImage: image)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
@@ -100,6 +107,9 @@ struct CropPhotoView: View {
             .padding(20)
             .navigationTitle("裁剪照片")
             .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: jpeg, initial: true) { _, newJPEG in
+                cachedImage = UIImage(data: newJPEG)
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {

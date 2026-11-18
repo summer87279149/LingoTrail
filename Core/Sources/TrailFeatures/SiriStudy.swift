@@ -130,19 +130,28 @@ public enum SiriStudy {
                     let client = LiveStudyClient.client
                     if try await client.connection() == nil { _ = try await client.connect() }
                     try await client.flush(true)
-                    while !Task.isCancelled {
-                        if let message = try await LiveStudyClient.siriAnswer(event: event, command: command) {
-                            let answer = Answer(
+                    if let message = try await LiveStudyClient.streamSiriAnswer(
+                        event: event,
+                        command: command,
+                        onUpdate: { msg in
+                            await progress.update(Answer(
                                 eventID: event,
-                                messageID: message.id,
-                                text: message.generationStatus == "completed" ? message.contentMarkdown : nil,
+                                messageID: msg.id,
+                                text: msg.generationStatus == "completed" ? msg.contentMarkdown : nil,
                                 saved: true,
-                                failed: !message.isRunning && message.generationStatus != "completed"
-                            )
-                            await progress.update(answer)
-                            if !message.isRunning { return answer }
+                                failed: !msg.isRunning && msg.generationStatus != "completed"
+                            ))
                         }
-                        try await Task.sleep(for: .milliseconds(400))
+                    ) {
+                        let finalAnswer = Answer(
+                            eventID: event,
+                            messageID: message.id,
+                            text: message.generationStatus == "completed" ? message.contentMarkdown : nil,
+                            saved: true,
+                            failed: !message.isRunning && message.generationStatus != "completed"
+                        )
+                        await progress.update(finalAnswer)
+                        return finalAnswer
                     }
                 } catch {}
                 return await progress.latest

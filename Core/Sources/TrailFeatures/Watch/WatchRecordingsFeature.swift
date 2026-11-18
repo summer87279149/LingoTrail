@@ -9,7 +9,11 @@ struct WatchRecordingsFeature {
         var recordings: [WatchRecordingItem] = []
         var vocabulary: [WatchVocabularyEntry] = []
         var isLoading = true
-        var isLoadingTranscript = false
+        var loadingTranscriptFileId: String?
+        var isLoadingTranscript: Bool {
+            get { loadingTranscriptFileId != nil }
+            set { if !newValue { loadingTranscriptFileId = nil } }
+        }
         var isRetranslating = false
         var isSubmitting = false
         var isVocabularyPresented = false
@@ -89,6 +93,17 @@ struct WatchRecordingsFeature {
             return doc.translationState == "running" || doc.translationState == nil
         }
 
+        var hasActiveBackgroundWork: Bool {
+            if isTranslationRunning || isRetranslating { return true }
+            return recordings.contains { rec in
+                if rec.localPendingUpload { return true }
+                if rec.transcriptionState == "queued" || rec.transcriptionState == "running" { return true }
+                if rec.macState == "receiving" || rec.macState == "processing" { return true }
+                if rec.canOpenTranscript && (rec.translationState == "running" || rec.translationState == nil) { return true }
+                return false
+            }
+        }
+
         var canMergePrevious: Bool {
             guard let start = selectedStartIndex else { return false }
             return start > 0
@@ -109,6 +124,7 @@ struct WatchRecordingsFeature {
         case binding(BindingAction<State>)
         case task
         case refresh
+        case pollTickIfActive
         case pollActiveTranscriptIfNeeded
         case loadedRecordings([WatchRecordingItem])
         case loadedVocabulary([WatchVocabularyEntry])
@@ -168,11 +184,30 @@ struct WatchRecordingsFeature {
                     },
                     .run { [clock] send in
                         for await _ in clock.timer(interval: .seconds(3)) {
-                            await send(.refresh)
-                            await send(.pollActiveTranscriptIfNeeded)
+                            await send(.pollTickIfActive)
                         }
                     }
                 )
+
+            case .pollTickIfActive:
+                guard state.hasActiveBackgroundWork else { return .none }
+                let needsListRefresh = state.recordings.contains { rec in
+                    rec.localPendingUpload
+                        || rec.transcriptionState == "queued"
+                        || rec.transcriptionState == "running"
+                        || rec.macState == "receiving"
+                        || rec.macState == "processing"
+                        || (rec.canOpenTranscript && (rec.translationState == "running" || rec.translationState == nil))
+                }
+                let needsDocPoll = state.isTranslationRunning || state.isRetranslating
+                if needsListRefresh && needsDocPoll {
+                    return .merge(.send(.refresh), .send(.pollActiveTranscriptIfNeeded))
+                } else if needsListRefresh {
+                    return .send(.refresh)
+                } else if needsDocPoll {
+                    return .send(.pollActiveTranscriptIfNeeded)
+                }
+                return .none
 
             case .refresh:
                 return .run { [study] send in
@@ -292,7 +327,7 @@ struct WatchRecordingsFeature {
                 }
 
             case .selectRecording(let fileId):
-                state.isLoadingTranscript = true
+                state.loadingTranscriptFileId = fileId
                 state.error = nil
                 return .run { [study] send in
                     do {
@@ -347,7 +382,7 @@ struct WatchRecordingsFeature {
                 return .none
 
             case let .loadedTranscript(doc, preserveSelection):
-                state.isLoadingTranscript = false
+                state.loadingTranscriptFileId = nil
                 if doc.translationState == "completed" || doc.translationState == "failed" || doc.translationState == "skipped" {
                     state.isRetranslating = false
                 }

@@ -6,12 +6,12 @@ struct MarkdownAnswer: View {
     let markdown: String
 
     var body: some View {
-        MarkdownView(text: markdown, config: config, listener: nil)
+        MarkdownView(text: markdown, config: Self.sharedConfig, listener: nil)
             .tint(TrailStyle.accent)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var config: MarkdownRenderConfig {
+    private static let sharedConfig: MarkdownRenderConfig = {
         let body = streamingTextFonts(size: 16, weight: .regular)
         let heading = streamingTextFonts(size: 22, weight: .semibold)
         let ink = TrailStyle.ink
@@ -41,9 +41,9 @@ struct MarkdownAnswer: View {
             citationConfig: .init(isEnabled: false, font: uiFont(size: 12, weight: .medium),
                                   textColor: TrailStyle.accent, backgroundColor: .clear)
         )
-    }
+    }()
 
-    private func streamingTextFonts(size: CGFloat, weight: UIFont.Weight) -> TextFonts {
+    private static func streamingTextFonts(size: CGFloat, weight: UIFont.Weight) -> TextFonts {
         TextFonts(
             normal: uiFont(size: size, weight: weight),
             italic: italicFont(size: size, weight: weight),
@@ -54,14 +54,14 @@ struct MarkdownAnswer: View {
         )
     }
 
-    private func uiFont(size: CGFloat, weight: UIFont.Weight) -> UIFont {
+    private static func uiFont(size: CGFloat, weight: UIFont.Weight) -> UIFont {
         let baseFont = UIFont.systemFont(ofSize: size, weight: weight)
         let roundedDescriptor = baseFont.fontDescriptor.withDesign(.rounded)
             ?? baseFont.fontDescriptor
         return UIFont(descriptor: roundedDescriptor, size: size)
     }
 
-    private func italicFont(size: CGFloat, weight: UIFont.Weight) -> UIFont {
+    private static func italicFont(size: CGFloat, weight: UIFont.Weight) -> UIFont {
         let baseFont = uiFont(size: size, weight: weight)
         guard let descriptor = baseFont.fontDescriptor.withSymbolicTraits(.traitItalic) else {
             return baseFont

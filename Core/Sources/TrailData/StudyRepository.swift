@@ -15,6 +15,14 @@ actor StudyRepository {
         audioDirectory = directory.appending(path: "Audio", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: photoDirectory, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: audioDirectory, withIntermediateDirectories: true)
+        #if os(iOS) || os(watchOS)
+        for dir in [directory, photoDirectory, audioDirectory] {
+            try? FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: dir.path
+            )
+        }
+        #endif
         let store = try SQLiteStore(directory.appending(path: "pending.sqlite"))
         try store.executeScript(Self.schema)
         try? store.executeScript("ALTER TABLE local_studies ADD COLUMN source TEXT")
@@ -27,6 +35,7 @@ actor StudyRepository {
         try? store.executeScript("ALTER TABLE watch_selections ADD COLUMN next_attempt_at_ms INTEGER NOT NULL DEFAULT 0")
         try? store.executeScript("ALTER TABLE watch_selections ADD COLUMN last_error TEXT")
         try? store.executeScript("ALTER TABLE watch_selections ADD COLUMN error_code TEXT")
+        try store.executeScript(Self.indexes)
         if let stored = try store.read("SELECT value FROM settings WHERE key = 'namespace'", map: { $0.text(0) }).first ?? nil {
             namespace = stored
         } else {
@@ -93,6 +102,64 @@ actor StudyRepository {
             study.commands = eventCommands[id, default: []]
             return study
         }
+    }
+
+    func study(id eventID: String) throws -> LocalStudy? {
+        let commands = try db.read("""
+            SELECT \(Self.commandColumns)
+            FROM outbox o JOIN local_studies s ON s.id = o.event_id
+            WHERE o.event_id = ?
+              AND (o.state NOT IN ('acknowledged', 'cancelled')
+                   OR (o.state = 'acknowledged' AND o.resulting_revision > COALESCE(s.snapshot_revision, 0)))
+            ORDER BY o.local_sequence
+            """, [.text(eventID)], map: Self.readCommand)
+        let watchIssues = try db.read("""
+            SELECT candidate_id, needs_attention, attempt, next_attempt_at_ms, last_error, error_code
+            FROM watch_selections
+            WHERE candidate_id = ? AND state = 'pending'
+              AND (COALESCE(needs_attention, 0) != 0 OR last_error IS NOT NULL)
+            """, [.text(eventID)]) { row in
+            let cid = try row.required(row.text(0))
+            let attention = (row.integer(1) ?? 0) != 0
+            return QueuedCommand(
+                id: cid,
+                eventId: cid,
+                sequence: 0,
+                draft: CommandDraft(type: .createEvent),
+                initialRevision: nil,
+                body: Data(),
+                state: attention ? "needs_attention" : "queued",
+                attempt: Int(row.integer(2) ?? 0),
+                nextAttemptAtMs: row.integer(3) ?? 0,
+                lastError: row.text(4),
+                errorCode: row.text(5)
+            )
+        }
+        var combined = commands
+        for issue in watchIssues.reversed() {
+            combined.insert(issue, at: 0)
+        }
+        return try db.read("""
+            SELECT id, input_json, question, created_at_ms, revision, snapshot_json, source, mode
+              FROM local_studies WHERE id = ? LIMIT 1
+            """, [.text(eventID)]) { row in
+            let id = try row.required(row.text(0))
+            let input = try APIJSON.decode(StudyInput.self, from: row.required(row.data(1)))
+            let snapshot = try row.data(5).map { try APIJSON.decode(EventSnapshot.self, from: $0) }
+            let storedMode = row.text(7).flatMap(StudyMode.init(rawValue:))
+            var study = LocalStudy(
+                id: id,
+                input: input,
+                question: row.text(2),
+                createdAtMs: try row.required(row.integer(3)),
+                revision: row.integer(4).map(Int.init),
+                snapshot: snapshot,
+                source: row.text(6),
+                mode: storedMode
+            )
+            study.commands = combined
+            return study
+        }.first
     }
 
     func submit(_ input: StudyInput, jpeg: Data?, question: String?) throws -> String {
@@ -725,6 +792,27 @@ actor StudyRepository {
             """, [.integer(nowMs)]) { _ in true }.first == true
     }
 
+    func nextRetryDelayMs(nowMs: Int64 = nowInMilliseconds()) throws -> Int64? {
+        let earliest = try db.read("""
+            SELECT MIN(due_ms) FROM (
+                SELECT COALESCE(next_attempt_at_ms, 0) AS due_ms
+                  FROM outbox
+                 WHERE state IN ('queued', 'sending')
+                UNION ALL
+                SELECT COALESCE(next_attempt_at_ms, 0) AS due_ms
+                  FROM intake_files
+                 WHERE kind = 'audio' AND state NOT IN ('received', 'needs_attention')
+                   AND relative_path IS NOT NULL
+                UNION ALL
+                SELECT COALESCE(next_attempt_at_ms, 0) AS due_ms
+                  FROM watch_selections
+                 WHERE state = 'pending' AND COALESCE(needs_attention, 0) = 0
+            )
+            """) { $0.integer(0) }.first ?? nil
+        guard let earliest else { return nil }
+        return earliest <= nowMs ? 0 : max(250, earliest - nowMs)
+    }
+
     func pendingAudioUploads(nowMs: Int64 = nowInMilliseconds()) throws -> [AudioUpload] {
         try db.read("""
             SELECT file_id, relative_path, sha256, metadata_json, COALESCE(attempt, 0)
@@ -997,6 +1085,14 @@ actor StudyRepository {
             created_at_ms INTEGER NOT NULL,
             updated_at_ms INTEGER NOT NULL
         );
+        """
+
+    private static let indexes = """
+        CREATE INDEX IF NOT EXISTS idx_local_studies_created ON local_studies(created_at_ms DESC, id ASC);
+        CREATE INDEX IF NOT EXISTS idx_outbox_state_due ON outbox(state, next_attempt_at_ms, created_at_ms, local_sequence);
+        CREATE INDEX IF NOT EXISTS idx_outbox_event ON outbox(event_id, local_sequence);
+        CREATE INDEX IF NOT EXISTS idx_intake_kind_state_due ON intake_files(kind, state, next_attempt_at_ms, created_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_watch_sel_state_due ON watch_selections(state, needs_attention, next_attempt_at_ms);
         """
 }
 

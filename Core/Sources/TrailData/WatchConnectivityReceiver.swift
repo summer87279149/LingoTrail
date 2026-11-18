@@ -58,7 +58,15 @@ final class WatchConnectivityReceiver: NSObject, WCSessionDelegate, @unchecked S
     private override init() {
         let dir = URL.applicationSupportDirectory
             .appending(path: "LingoTrail/AudioStaging", directoryHint: .isDirectory)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        )
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: dir.path
+        )
         self.stagingDirectory = dir
         super.init()
         #if targetEnvironment(simulator)
@@ -199,7 +207,14 @@ final class WatchConnectivityReceiver: NSObject, WCSessionDelegate, @unchecked S
                 try FileManager.default.removeItem(at: stagedURL)
             }
             try FileManager.default.copyItem(at: file.fileURL, to: stagedURL)
-            try JSONEncoder().encode(sidecar).write(to: sidecarURL, options: .atomic)
+            try? FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: stagedURL.path
+            )
+            try JSONEncoder().encode(sidecar).write(
+                to: sidecarURL,
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            )
         } catch {
             try? FileManager.default.removeItem(at: stagedURL)
             try? FileManager.default.removeItem(at: sidecarURL)

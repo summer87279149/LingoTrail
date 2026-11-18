@@ -94,8 +94,8 @@ struct StudyDetailView: View {
                 }
             }
         }
-        .task(id: scenePhase == .active && isPaired && item.revision != nil && !item.isDiscarded) {
-            if scenePhase == .active && isPaired && item.revision != nil && !item.isDiscarded {
+        .task(id: shouldObserveLiveStream) {
+            if shouldObserveLiveStream {
                 await store.send(.observe(item.id)).finish()
             }
         }
@@ -107,6 +107,14 @@ struct StudyDetailView: View {
             if item.revision != nil { await store.send(.refresh(item.id)).finish() }
             await store.send(.flush(force: true)).finish()
         }
+    }
+
+    private var shouldObserveLiveStream: Bool {
+        guard scenePhase == .active, isPaired, item.revision != nil, !item.isDiscarded else { return false }
+        if item.snapshot == nil || answers.isEmpty { return true }
+        if answers.contains(where: \.isRunning) { return true }
+        if item.commands.contains(where: { $0.state != "acknowledged" && $0.state != "cancelled" }) { return true }
+        return false
     }
 
     private var canEditOriginal: Bool {

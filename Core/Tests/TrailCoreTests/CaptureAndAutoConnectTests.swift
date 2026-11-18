@@ -370,4 +370,98 @@ struct CaptureAndAutoConnectTests {
         #expect(capStore.state.category == .game)
         #expect(capStore.state.message == nil)
     }
+
+    @MainActor
+    @Test("Single-study read, smart nextRetryDelayMs, and zero idle polling in LibraryFeature.start")
+    func singleStudyReadAndZeroIdlePolling() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appending(path: "lingotrail-smart-retry-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let repo = try StudyRepository(directory: tempDir)
+        #expect(try await repo.nextRetryDelayMs() == nil)
+
+        let (eventID, _) = try await repo.submitSiri(
+            original: "Cut to the chase.",
+            context: nil,
+            sourceTitle: nil,
+            question: nil
+        )
+        #expect(try await repo.nextRetryDelayMs() == 0)
+
+        let singleBefore = try #require(try await repo.study(id: eventID))
+        #expect(singleBefore.displayText == "Cut to the chase.")
+
+        let cmd = try #require(try await repo.nextCommand())
+        try await repo.deferWhileProcessing(cmd, delayMs: 2_000)
+        let backoffDelay = try #require(try await repo.nextRetryDelayMs())
+        #expect(backoffDelay >= 250 && backoffDelay <= 2_500)
+
+        try await repo.acknowledge(cmd, with: CommandReceipt(
+            commandId: cmd.id,
+            eventId: eventID,
+            resultingRevision: 1,
+            messageId: "msg-1",
+            inputVersion: 1
+        ))
+        // Once acknowledged, retry timer goes completely dormant (nil)!
+        #expect(try await repo.nextRetryDelayMs() == nil)
+
+        let snap = EventSnapshot(
+            event: .init(id: eventID, revision: 1, status: "active", masteryRating: 0, learningReason: nil, source: "siri", mode: .comprehension),
+            inputs: [.init(version: 1, selectedText: "Cut to the chase.", contextText: nil)],
+            messages: [
+                StudyMessage(id: "msg-1", inputVersion: 1, messageIndex: 0, role: "assistant", generationStatus: "streaming", contentRevision: 1, contentMarkdown: "开门见山")
+            ]
+        )
+        try await repo.saveSnapshot(snap)
+        let applied = try await repo.applyCheckpoint(
+            MessageCheckpoint(messageId: "msg-1", contentRevision: 2, generationStatus: "completed", contentMarkdown: "开门见山，直奔主题。"),
+            eventID: eventID
+        )
+        #expect(applied == true)
+        let singleAfter = try #require(try await repo.study(id: eventID))
+        #expect(singleAfter.snapshot?.messages.first?.contentMarkdown == "开门见山，直奔主题。")
+        #expect(singleAfter.snapshot?.messages.first?.generationStatus == "completed")
+
+        // Verify LibraryFeature.start with TestClock does NOT wake or poll network after initial load when queues are idle!
+        let testClock = TestClock()
+        let intakeCalls = LockIsolated(0)
+        let store = Store(initialState: LibraryFeature.State()) {
+            LibraryFeature()
+        } withDependencies: {
+            $0.continuousClock = testClock
+            $0.study = StudyClient(
+                list: { [singleAfter] },
+                getStudy: { id in id == eventID ? singleAfter : nil },
+                submit: { _, _, _ in "" },
+                enqueue: { _, _, _ in },
+                supplyOriginal: { _, _ in },
+                flush: { _ in },
+                refresh: { _ in },
+                observe: { _, _ in },
+                resolveConflict: { _, _, _, _ in },
+                cancelRejected: { _ in },
+                connection: { MacConnection(address: "http://macmini.sgponte:8792") },
+                connect: { MacConnection(address: "http://macmini.sgponte:8792") },
+                watchNetwork: { AsyncStream { $0.finish() } },
+                watchAudioEvents: { AsyncStream { $0.finish() } },
+                watchRecordings: {
+                    intakeCalls.withValue { $0 += 1 }
+                    return []
+                },
+                watchTranscript: { _ in throw TrailError.message("unused") },
+                selectWatchTranscript: { _ in "" },
+                hasDueWatchWork: { false },
+                nextRetryDelayMs: { nil }
+            )
+        }
+
+        await store.send(.start).finish()
+        let baselineCalls = intakeCalls.value
+        #expect(baselineCalls >= 1)
+
+        // Advance clock by 60 full seconds: zero background polling calls!
+        await testClock.advance(by: .seconds(60))
+        #expect(intakeCalls.value == baselineCalls)
+    }
 }

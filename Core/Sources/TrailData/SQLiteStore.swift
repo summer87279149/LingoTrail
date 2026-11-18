@@ -19,13 +19,19 @@ final class SQLiteStore {
 
     init(_ url: URL) throws {
         var connection: OpaquePointer?
-        guard sqlite3_open_v2(url.path, &connection, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+        #if os(iOS) || os(watchOS)
+        let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_FILEPROTECTION_COMPLETEUNTILFIRSTUSERAUTHENTICATION
+        #else
+        let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+        #endif
+        guard sqlite3_open_v2(url.path, &connection, flags, nil) == SQLITE_OK,
               let connection else {
             sqlite3_close(connection)
             throw TrailError.message("打不开手机里的学习记录。")
         }
         database = connection
         sqlite3_busy_timeout(database, 2500)
+        _ = sqlite3_exec(database, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;", nil, nil, nil)
     }
 
     deinit { sqlite3_close(database) }

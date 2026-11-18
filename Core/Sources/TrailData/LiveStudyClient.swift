@@ -1,6 +1,82 @@
 import Foundation
 import Network
 import TrailDomain
+#if canImport(UIKit) && os(iOS)
+import UIKit
+#endif
+
+#if canImport(UIKit) && os(iOS)
+private final class BackgroundAssertionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var id: UIBackgroundTaskIdentifier = .invalid
+    private var workTask: Task<Void, Never>?
+
+    init() {}
+
+    func setTask(_ task: Task<Void, Never>) {
+        lock.lock()
+        workTask = task
+        lock.unlock()
+    }
+
+    func start(_ newID: UIBackgroundTaskIdentifier) {
+        lock.lock()
+        id = newID
+        lock.unlock()
+    }
+
+    func finishOnMain() {
+        lock.lock()
+        let current = id
+        id = .invalid
+        workTask = nil
+        lock.unlock()
+        guard current != .invalid else { return }
+        Task { @MainActor in
+            UIApplication.shared.endBackgroundTask(current)
+        }
+    }
+
+    func expire() {
+        lock.lock()
+        let task = workTask
+        let current = id
+        id = .invalid
+        workTask = nil
+        lock.unlock()
+        task?.cancel()
+        guard current != .invalid else { return }
+        Task { @MainActor in
+            UIApplication.shared.endBackgroundTask(current)
+        }
+    }
+}
+#endif
+
+private func withBackgroundTaskBudget<T: Sendable>(
+    name: String,
+    operation: @escaping @Sendable () async throws -> T
+) async rethrows -> T {
+    #if canImport(UIKit) && os(iOS)
+    let box = BackgroundAssertionBox()
+    let bgID = await MainActor.run {
+        UIApplication.shared.beginBackgroundTask(withName: name) {
+            box.expire()
+        }
+    }
+    box.start(bgID)
+    defer { box.finishOnMain() }
+    let runner = Task { try await operation() }
+    box.setTask(Task { _ = try? await runner.value })
+    return try await withTaskCancellationHandler {
+        try await runner.value
+    } onCancel: {
+        runner.cancel()
+    }
+    #else
+    return try await operation()
+    #endif
+}
 
 package enum LiveStudyClient {
     private static let service = Service()
@@ -28,28 +104,30 @@ package enum LiveStudyClient {
                 try? FileManager.default.removeItem(at: sidecarURL)
             }
         }
-        do {
-            let repo = try await service.storage()
-            let savedID = try await repo.receiveWatchAudio(
-                from: stagingURL,
-                fileId: fileId,
-                expectedSha256: expectedSha256,
-                sessionId: sessionId,
-                segmentStartMs: segmentStartMs,
-                segmentEndMs: segmentEndMs,
-                durationMs: durationMs,
-                recordedAtMs: recordedAtMs,
-                bookmarksMs: bookmarksMs
-            )
-            let recentAll = (try? await repo.recentAcknowledgedAudioIDs()) ?? [savedID]
-            #if canImport(WatchConnectivity) && os(iOS)
-            WatchConnectivityReceiver.shared.sendReceiptsToWatch(fileID: savedID, recentAllIDs: recentAll)
-            #endif
-            WatchEventBroadcaster.shared.notify()
-            try? await service.flush(force: true)
-            WatchEventBroadcaster.shared.notify()
-        } catch {
-            try? FileManager.default.removeItem(at: stagingURL)
+        await withBackgroundTaskBudget(name: "LingoTrail.IngestWatchAudio") {
+            do {
+                let repo = try await service.storage()
+                let savedID = try await repo.receiveWatchAudio(
+                    from: stagingURL,
+                    fileId: fileId,
+                    expectedSha256: expectedSha256,
+                    sessionId: sessionId,
+                    segmentStartMs: segmentStartMs,
+                    segmentEndMs: segmentEndMs,
+                    durationMs: durationMs,
+                    recordedAtMs: recordedAtMs,
+                    bookmarksMs: bookmarksMs
+                )
+                let recentAll = (try? await repo.recentAcknowledgedAudioIDs()) ?? [savedID]
+                #if canImport(WatchConnectivity) && os(iOS)
+                WatchConnectivityReceiver.shared.sendReceiptsToWatch(fileID: savedID, recentAllIDs: recentAll)
+                #endif
+                WatchEventBroadcaster.shared.notify()
+                try? await service.flush(force: true)
+                WatchEventBroadcaster.shared.notify()
+            } catch {
+                try? FileManager.default.removeItem(at: stagingURL)
+            }
         }
     }
 
@@ -73,11 +151,11 @@ package enum LiveStudyClient {
 
     package static func followUp(event: String, message: String, question: String) async throws -> String {
         let repository = try await service.storage()
-        var current = try await repository.studies().first(where: { $0.id == event })
+        var current = try await repository.study(id: event)
         if current?.snapshot == nil, let api = try? await service.ensureConnectedAPI(),
            let remote = try? await api.event(event) {
             try? await repository.saveSnapshot(remote)
-            current = try await repository.studies().first(where: { $0.id == event })
+            current = try await repository.study(id: event)
         }
         guard let current, let snapshot = current.snapshot, let input = snapshot.currentInput else {
             throw TrailError.message("请先打开这条学习记录。")
@@ -102,14 +180,81 @@ package enum LiveStudyClient {
         return snapshot.messages.first { $0.id == messageID }
     }
 
+    package static func streamSiriAnswer(
+        event: String,
+        command: String,
+        onUpdate: @escaping @Sendable (StudyMessage) async -> Void
+    ) async throws -> StudyMessage? {
+        let api = try await service.ensureConnectedAPI()
+        let repo = try await service.storage()
+        var messageID: String?
+        while !Task.isCancelled && messageID == nil {
+            if let receipt = try await api.receipt(for: command), receipt.eventId == event {
+                messageID = receipt.messageId
+                break
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        guard let targetMessageID = messageID else { return nil }
+
+        let initialSnapshot = try await api.event(event)
+        try await repo.saveSnapshot(initialSnapshot)
+        if let msg = initialSnapshot.messages.first(where: { $0.id == targetMessageID }) {
+            await onUpdate(msg)
+            if !msg.isRunning { return msg }
+        }
+
+        while !Task.isCancelled {
+            do {
+                try await api.stream(event) { checkpoint in
+                    _ = try await repo.applyCheckpoint(checkpoint, eventID: event)
+                    guard checkpoint.messageId == targetMessageID else { return }
+                    let updated = StudyMessage(
+                        id: checkpoint.messageId,
+                        inputVersion: initialSnapshot.currentInput?.version ?? 1,
+                        messageIndex: 0,
+                        role: "assistant",
+                        generationStatus: checkpoint.generationStatus,
+                        contentRevision: checkpoint.contentRevision,
+                        contentMarkdown: checkpoint.contentMarkdown
+                    )
+                    await onUpdate(updated)
+                    if !updated.isRunning {
+                        throw CancellationError()
+                    }
+                }
+            } catch is CancellationError {
+                if let latest = try? await repo.study(id: event)?.snapshot?.messages.first(where: { $0.id == targetMessageID }),
+                   !latest.isRunning {
+                    return latest
+                }
+                if Task.isCancelled { throw CancellationError() }
+            } catch {}
+
+            let refreshed = try await api.event(event)
+            try await repo.saveSnapshot(refreshed)
+            if let msg = refreshed.messages.first(where: { $0.id == targetMessageID }) {
+                await onUpdate(msg)
+                if !msg.isRunning { return msg }
+            }
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        return nil
+    }
+
     package static var client: StudyClient {
         activateWatchBridge()
         return StudyClient(
             list: { try await service.storage().studies() },
+            getStudy: { try await service.storage().study(id: $0) },
             submit: { try await service.storage().submit($0, jpeg: $1, question: $2) },
             enqueue: { _ = try await service.storage().enqueue($0, eventID: $1, observedRevision: $2) },
             supplyOriginal: { try await service.storage().supplyOriginal($0, input: $1) },
-            flush: { try await service.flush(force: $0) },
+            flush: { force in
+                try await withBackgroundTaskBudget(name: "LingoTrail.FlushOutbox") {
+                    try await service.flush(force: force)
+                }
+            },
             refresh: { try await service.refresh($0) },
             observe: { try await service.observe($0, didUpdate: $1) },
             resolveConflict: { try await service.storage().resolveConflict($0, eventID: $1, revision: $2, retry: $3) },
@@ -122,6 +267,7 @@ package enum LiveStudyClient {
             watchTranscript: { try await service.watchTranscript($0) },
             selectWatchTranscript: { try await service.selectWatchTranscript($0) },
             hasDueWatchWork: { (try? await service.storage().hasPendingWatchWork()) == true },
+            nextRetryDelayMs: { try await service.storage().nextRetryDelayMs() },
             retryWatchTranscription: { try await service.retryWatchTranscription($0) },
             retranslateWatchTranscript: { try await service.retranslateWatchTranscript($0) },
             watchVocabulary: { try await service.watchVocabulary() },
@@ -144,6 +290,7 @@ package enum LiveStudyClient {
 
 private actor Service {
     private var repository: StudyRepository?
+    private var cachedAPI: (namespace: String, client: MacAPI)?
     private var isFlushing = false
     private let address: URL = {
         #if targetEnvironment(simulator)
@@ -164,6 +311,15 @@ private actor Service {
         return opened
     }
 
+    private func sharedAPI(for namespace: String) -> MacAPI {
+        if let cachedAPI, cachedAPI.namespace == namespace {
+            return cachedAPI.client
+        }
+        let client = MacAPI(address: address, namespace: namespace)
+        cachedAPI = (namespace, client)
+        return client
+    }
+
     func connection() -> MacConnection? {
         guard UserDefaults.standard.bool(forKey: connectedKey) else { return nil }
         return MacConnection(address: address.absoluteString)
@@ -171,7 +327,7 @@ private actor Service {
 
     func connectedAPI() throws -> MacAPI? {
         guard connection() != nil else { return nil }
-        return MacAPI(address: address, namespace: try storage().namespace)
+        return sharedAPI(for: try storage().namespace)
     }
 
     func ensureConnectedAPI() async throws -> MacAPI {
@@ -179,12 +335,13 @@ private actor Service {
             return existing
         }
         _ = try await connect()
-        return MacAPI(address: address, namespace: try storage().namespace)
+        return sharedAPI(for: try storage().namespace)
     }
 
     func connect() async throws -> MacConnection {
         let store = try storage()
-        let health = try await MacAPI(address: address, namespace: store.namespace).health()
+        let api = sharedAPI(for: store.namespace)
+        let health = try await api.health()
         let id = health.serviceId.lowercased()
         try await store.checkServiceID(id)
         try await store.bindServiceID(id)

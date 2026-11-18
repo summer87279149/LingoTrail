@@ -19,6 +19,7 @@ struct LibraryFeature {
         var error: String?
         var isFlushing = false
         var isConnectingAutomatically = false
+        var isStarted = false
         var shortcutResult: String?
         var waitForShortcutSave = false
     }
@@ -31,10 +32,13 @@ struct LibraryFeature {
         case connectAutomatically
         case automaticConnectionFinished(MacConnection?)
         case reload
+        case reloadSingleStudy(String)
         case loadedStudies([LocalStudy])
+        case updatedSingleStudy(LocalStudy)
         case reloadWatchSummary
         case loadedWatchSummary(count: Int, hasDue: Bool)
         case watchDueUpdated(Bool)
+        case scheduleRetryIfNeeded
         case failed(String)
         case openCapture
         case openWatchRecordings
@@ -52,7 +56,10 @@ struct LibraryFeature {
         case openSiriStudy(String)
     }
 
-    private enum CancelID { case reload }
+    private enum CancelID {
+        case reload
+        case retryTimer
+    }
 
     @Dependency(\.study) private var study
     @Dependency(\.continuousClock) private var clock
@@ -67,6 +74,7 @@ struct LibraryFeature {
                 state.error = nil
                 return .none
             case .start:
+                state.isStarted = true
                 state.isFlushing = false
                 state.isConnectingAutomatically = false
                 return .merge(
@@ -92,19 +100,6 @@ struct LibraryFeature {
                             await send(.connectAutomatically)
                             await send(.flush(force: true))
                         }
-                    },
-                    .run { [clock] send in
-                        for await _ in clock.timer(interval: .seconds(5)) {
-                            await send(.connectAutomatically)
-                            await send(.reloadWatchSummary)
-                        }
-                    },
-                    .run { [clock, study] send in
-                        for await _ in clock.timer(interval: .seconds(1)) {
-                            let due = (try? await study.hasDueWatchWork()) == true
-                            await send(.watchDueUpdated(due))
-                            await send(.flush(force: false))
-                        }
                     }
                 )
             case .connectAutomatically:
@@ -128,7 +123,7 @@ struct LibraryFeature {
             case .automaticConnectionFinished(let mac):
                 state.isConnectingAutomatically = false
                 state.mac = mac
-                guard mac != nil else { return .none }
+                guard mac != nil else { return .send(.scheduleRetryIfNeeded) }
                 return .merge(.send(.flush(force: true)), .send(.reloadWatchSummary))
             case .loadedConnection(let mac):
                 state.mac = mac
@@ -139,6 +134,25 @@ struct LibraryFeature {
                     catch { await send(.failed(shownError(error, fallback: "学习记录读取失败。"))) }
                 }
                 .cancellable(id: CancelID.reload, cancelInFlight: true)
+            case .reloadSingleStudy(let id):
+                return .run { [study] send in
+                    if let single = try? await study.getStudy(id) {
+                        await send(.updatedSingleStudy(single))
+                    } else if let all = try? await study.list() {
+                        await send(.loadedStudies(all))
+                    }
+                }
+            case .updatedSingleStudy(let updated):
+                if let idx = state.studies.firstIndex(where: { $0.id == updated.id }) {
+                    state.studies[idx] = updated
+                } else {
+                    state.studies.insert(updated, at: 0)
+                }
+                if let id = state.pendingNavigation, id == updated.id {
+                    state.pendingNavigation = nil
+                    state.navigation = [id]
+                }
+                return .send(.scheduleRetryIfNeeded)
             case .reloadWatchSummary:
                 return .run { [study] send in
                     let due = (try? await study.hasDueWatchWork()) == true
@@ -151,10 +165,23 @@ struct LibraryFeature {
             case let .loadedWatchSummary(count, hasDue):
                 state.watchRecordingCount = count
                 state.hasDueWatchSync = hasDue
-                return .none
+                return .send(.scheduleRetryIfNeeded)
             case .watchDueUpdated(let hasDue):
                 state.hasDueWatchSync = hasDue
-                return .none
+                return hasDue ? .send(.flush(force: false)) : .none
+            case .scheduleRetryIfNeeded:
+                guard state.isStarted else { return .none }
+                return .run { [study, clock] send in
+                    guard let delayMs = try? await study.nextRetryDelayMs() else { return }
+                    let waitMs = delayMs > 0 ? Int(min(delayMs + 25, 60_000)) : 1_500
+                    try? await clock.sleep(for: .milliseconds(waitMs))
+                    guard !Task.isCancelled else { return }
+                    let due = (try? await study.hasDueWatchWork()) == true
+                    await send(.watchDueUpdated(due))
+                    await send(.connectAutomatically)
+                    await send(.flush(force: false))
+                }
+                .cancellable(id: CancelID.retryTimer, cancelInFlight: true)
             case .loadedStudies(let studies):
                 state.studies = studies
                 state.isLoading = false
@@ -162,11 +189,11 @@ struct LibraryFeature {
                     state.pendingNavigation = nil
                     state.navigation = [id]
                 }
-                return .none
+                return .send(.scheduleRetryIfNeeded)
             case .failed(let message):
                 state.error = message
                 state.isLoading = false
-                return .none
+                return .send(.scheduleRetryIfNeeded)
             case .openCapture:
                 state.capture = CaptureFeature.State()
                 return .none
@@ -197,7 +224,9 @@ struct LibraryFeature {
                 guard state.mac != nil, !state.isFlushing,
                       force || state.hasDueWatchSync || state.studies.contains(where: {
                           $0.commands.contains { ["queued", "sending"].contains($0.state) && $0.nextAttemptAtMs <= nowInMilliseconds() }
-                      }) else { return .none }
+                      }) else {
+                    return .send(.scheduleRetryIfNeeded)
+                }
                 state.isFlushing = true
                 state.hasDueWatchSync = false
                 return .run { [study] send in
@@ -223,13 +252,13 @@ struct LibraryFeature {
                     do { try await study.refresh(id) }
                     catch is CancellationError { return }
                     catch { await send(.failed(shownError(error, fallback: "暂时无法从 Mac 刷新。"))) }
-                    await send(.reload)
+                    await send(.reloadSingleStudy(id))
                 }
             case .observe(let id):
                 return .run { [study, clock] send in
                     while !Task.isCancelled {
                         do {
-                            try await study.observe(id) { await send(.reload) }
+                            try await study.observe(id) { await send(.reloadSingleStudy(id)) }
                         } catch is CancellationError {
                             return
                         } catch {
