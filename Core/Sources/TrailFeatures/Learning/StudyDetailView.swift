@@ -111,7 +111,10 @@ struct StudyDetailView: View {
 
     private var canEditOriginal: Bool {
         if item.revision != nil { return canContinue }
-        return item.commands.contains { $0.draft.type == .createEvent && $0.body == nil }
+        return item.commands.contains {
+            $0.draft.type == .createEvent && $0.body == nil
+                && $0.state != "sending" && $0.errorCode != "reading_photo"
+        }
     }
 
     private func beginEditing() {

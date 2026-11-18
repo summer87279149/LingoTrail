@@ -186,7 +186,8 @@ actor StudyRepository {
             let draft = try db.read("""
                 SELECT draft_json FROM outbox
                 WHERE event_id = ? AND command_type = 'create_event' AND request_body IS NULL
-                  AND state IN ('queued', 'needs_attention') AND COALESCE(error_code, '') != 'unpaired'
+                  AND state IN ('queued', 'needs_attention')
+                  AND COALESCE(error_code, '') NOT IN ('unpaired', 'reading_photo')
                 """, [.text(id)]) { row in
                     try APIJSON.decode(CommandDraft.self, from: row.required(row.data(0)))
                 }.first
@@ -343,6 +344,36 @@ actor StudyRepository {
                 """, [.integer(Int64(receipt.resultingRevision)), .integer(nowInMilliseconds()), .text(command.id)])
         }
 
+        if let photoID = command.draft.input?.contextPayload?.photoId {
+            try? cleanReceivedPhoto(photoID)
+        }
+    }
+
+    func recoverDuplicateCreate(_ command: QueuedCommand, snapshot: EventSnapshot) throws {
+        guard command.draft.type == .createEvent, snapshot.event.id == command.eventId, snapshot.event.revision > 0 else {
+            return
+        }
+        var updatedInput = command.draft.input ?? StudyInput(selectedText: snapshot.currentInput?.selectedText ?? "", contextText: snapshot.currentInput?.contextText)
+        if let current = snapshot.currentInput {
+            updatedInput.selectedText = current.selectedText
+            updatedInput.contextText = current.contextText
+        }
+        let encodedInput = try APIJSON.encode(updatedInput)
+        let encodedSnapshot = try APIJSON.encode(snapshot)
+        try db.transaction {
+            try db.execute("""
+                UPDATE local_studies
+                   SET input_json = ?, revision = ?, snapshot_revision = ?, snapshot_json = ?
+                 WHERE id = ?
+                """, [.blob(encodedInput), .integer(Int64(snapshot.event.revision)),
+                      .integer(Int64(snapshot.event.revision)), .blob(encodedSnapshot), .text(command.eventId)])
+            try db.execute("""
+                UPDATE outbox
+                   SET state = 'acknowledged', resulting_revision = ?, last_error = NULL, error_code = NULL,
+                       request_body = NULL, acknowledged_at_ms = ?
+                 WHERE command_id = ?
+                """, [.integer(Int64(snapshot.event.revision)), .integer(nowInMilliseconds()), .text(command.id)])
+        }
         if let photoID = command.draft.input?.contextPayload?.photoId {
             try? cleanReceivedPhoto(photoID)
         }

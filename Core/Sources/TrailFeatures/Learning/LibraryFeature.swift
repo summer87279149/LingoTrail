@@ -108,10 +108,18 @@ struct LibraryFeature {
                     }
                 )
             case .connectAutomatically:
+                guard !state.isConnectingAutomatically else { return .none }
                 let hasUnpaired = state.studies.contains {
                     $0.commands.contains { $0.errorCode == "unpaired" }
                 }
-                guard (state.mac == nil || hasUnpaired), !state.isConnectingAutomatically else { return .none }
+                if state.mac != nil && !hasUnpaired {
+                    return .run { [study] send in
+                        if (try? await study.connection()) == nil {
+                            let mac = try? await study.connect()
+                            await send(.automaticConnectionFinished(mac))
+                        }
+                    }
+                }
                 state.isConnectingAutomatically = true
                 return .run { [study] send in
                     let mac = try? await study.connect()
@@ -119,8 +127,8 @@ struct LibraryFeature {
                 }
             case .automaticConnectionFinished(let mac):
                 state.isConnectingAutomatically = false
-                guard let mac else { return .none }
                 state.mac = mac
+                guard mac != nil else { return .none }
                 return .merge(.send(.flush(force: true)), .send(.reloadWatchSummary))
             case .loadedConnection(let mac):
                 state.mac = mac

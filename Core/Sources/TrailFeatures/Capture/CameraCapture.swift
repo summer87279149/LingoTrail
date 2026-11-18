@@ -14,13 +14,24 @@ struct CameraCapture: View {
     @State private var busy = false
     @State private var problem: String?
     @State private var selected: PhotosPickerItem?
+    @FocusState private var questionFocused: Bool
 
     var body: some View {
-        ZStack(alignment: .top) {
+        ZStack {
             Color.black.ignoresSafeArea()
-            CameraPreview(session: camera.session).ignoresSafeArea()
+            CameraPreview(session: camera.session)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    questionFocused = false
+                }
+        }
+        .safeAreaInset(edge: .top) {
             HStack(spacing: 12) {
-                Button { dismiss() } label: {
+                Button {
+                    questionFocused = false
+                    dismiss()
+                } label: {
                     Image(systemName: "xmark")
                         .font(.body.weight(.semibold))
                         .frame(width: 44, height: 44)
@@ -59,7 +70,8 @@ struct CameraCapture: View {
                 .disabled(busy)
             }
             .padding(.horizontal, 14)
-            .padding(.top, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
         }
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 10) {
@@ -82,6 +94,9 @@ struct CameraCapture: View {
                     text: $question,
                     prompt: Text("想顺便问什么？（可不填，直接拍）").foregroundStyle(.white.opacity(0.5))
                 )
+                .focused($questionFocused)
+                .submitLabel(.done)
+                .onSubmit { questionFocused = false }
                 .font(.subheadline)
                 .foregroundStyle(.white)
                 .padding(.horizontal, 14)
@@ -101,6 +116,7 @@ struct CameraCapture: View {
                     .disabled(busy)
                     Spacer()
                     Button {
+                        questionFocused = false
                         busy = true
                         Task {
                             let bytes = await camera.photo(rotation: CameraRotation.angle(for: UIDevice.current.orientation))
@@ -144,6 +160,7 @@ struct CameraCapture: View {
         .onDisappear { camera.stop() }
         .task(id: selected) {
             guard let item = selected else { return }
+            questionFocused = false
             busy = true
             let data = try? await item.loadTransferable(type: Data.self)
             guard !Task.isCancelled else { return }

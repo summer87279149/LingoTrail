@@ -76,14 +76,14 @@ package enum LiveStudyClient {
     }
 
     package static func readSiriAnswer(event: String, message: String) async throws -> StudyMessage? {
-        guard let api = try await service.connectedAPI() else { return nil }
+        let api = try await service.ensureConnectedAPI()
         let snapshot = try await api.event(event)
         try await service.storage().saveSnapshot(snapshot)
         return snapshot.messages.first { $0.id == message && $0.role == "assistant" }
     }
 
     package static func siriAnswer(event: String, command: String) async throws -> StudyMessage? {
-        guard let api = try await service.connectedAPI() else { return nil }
+        let api = try await service.ensureConnectedAPI()
         guard let receipt = try await api.receipt(for: command),
               let messageID = receipt.messageId, receipt.eventId == event else { return nil }
         let snapshot = try await api.event(event)
@@ -159,6 +159,14 @@ private actor Service {
         return MacAPI(address: address, namespace: try storage().namespace)
     }
 
+    func ensureConnectedAPI() async throws -> MacAPI {
+        if let existing = try connectedAPI() {
+            return existing
+        }
+        _ = try await connect()
+        return MacAPI(address: address, namespace: try storage().namespace)
+    }
+
     func connect() async throws -> MacConnection {
         let store = try storage()
         let health = try await MacAPI(address: address, namespace: store.namespace).health()
@@ -176,7 +184,7 @@ private actor Service {
         let localByID = Dictionary(uniqueKeysWithValues: localRecords.map { ($0.fileId, $0) })
 
         var remoteList: [MacAPI.RemoteIntakeStatus] = []
-        if let api = try connectedAPI() {
+        if let api = try? await ensureConnectedAPI() {
             remoteList = (try? await api.audioFiles()) ?? []
         }
 
@@ -229,15 +237,21 @@ private actor Service {
     }
 
     func watchTranscript(_ fileId: String) async throws -> WatchTranscriptDocument {
-        guard let api = try connectedAPI() else {
-            throw TrailError.message("请先连接 Mac，再查看录音转写结果。")
+        let api: MacAPI
+        do {
+            api = try await ensureConnectedAPI()
+        } catch let err as URLError {
+            throw TrailError.message(Self.connectionError(err))
         }
         return try await api.transcript(fileId)
     }
 
     func retryWatchTranscription(_ fileId: String) async throws {
-        guard let api = try connectedAPI() else {
-            throw TrailError.message("请先连接 Mac，再重试录音转写。")
+        let api: MacAPI
+        do {
+            api = try await ensureConnectedAPI()
+        } catch let err as URLError {
+            throw TrailError.message(Self.connectionError(err))
         }
         _ = try await api.retryAudioTranscription(fileId)
     }
@@ -245,7 +259,7 @@ private actor Service {
     func selectWatchTranscript(_ draft: WatchSelectionDraft) async throws -> String {
         let store = try storage()
         let candidateID = try await store.enqueueWatchSelection(draft)
-        if let api = try connectedAPI() {
+        if let api = try? await ensureConnectedAPI() {
             let pendingAll = try await store.pendingWatchSelections()
             if let pending = pendingAll.first(where: { $0.candidateId == candidateID }) {
                 do {
@@ -258,6 +272,9 @@ private actor Service {
                     throw CancellationError()
                 } catch {
                     let apiError = error as? APIError
+                    if apiError?.status == 401 {
+                        UserDefaults.standard.set(false, forKey: connectedKey)
+                    }
                     let needsAttention = [401, 409, 413, 422].contains(apiError?.status ?? 0)
                     let message = apiError?.localizedDescription
                         ?? (error as? TrailError)?.localizedDescription
@@ -277,9 +294,10 @@ private actor Service {
     }
 
     func flush(force: Bool) async throws {
-        guard !isFlushing, let api = try connectedAPI() else { return }
+        guard !isFlushing else { return }
         isFlushing = true
         defer { isFlushing = false }
+        guard let api = try? await ensureConnectedAPI() else { return }
         let store = try storage()
         if force { try await store.retryWaiting() }
 
@@ -294,6 +312,9 @@ private actor Service {
                     throw CancellationError()
                 } catch {
                     let apiError = error as? APIError
+                    if apiError?.status == 401 {
+                        UserDefaults.standard.set(false, forKey: connectedKey)
+                    }
                     let needsAttention = [401, 409, 413, 422].contains(apiError?.status ?? 0)
                     let message = apiError?.localizedDescription
                         ?? (error as? TrailError)?.localizedDescription
@@ -324,6 +345,9 @@ private actor Service {
                     throw CancellationError()
                 } catch {
                     let apiError = error as? APIError
+                    if apiError?.status == 401 {
+                        UserDefaults.standard.set(false, forKey: connectedKey)
+                    }
                     let needsAttention = [401, 409, 413, 422].contains(apiError?.status ?? 0)
                     let message = apiError?.localizedDescription
                         ?? (error as? TrailError)?.localizedDescription
@@ -388,6 +412,11 @@ private actor Service {
                 if apiError?.status == 401 {
                     UserDefaults.standard.set(false, forKey: connectedKey)
                 }
+                if command.draft.type == .createEvent, apiError?.code == "duplicate_origin",
+                   let snapshot = try? await api.event(command.eventId) {
+                    try await store.recoverDuplicateCreate(command, snapshot: snapshot)
+                    continue
+                }
                 let needsAttention = [401, 409, 413, 422].contains(apiError?.status ?? 0)
                 let message = apiError?.localizedDescription ?? (error as? TrailError)?.localizedDescription
                     ?? (error as? URLError).map(Self.connectionError)
@@ -404,10 +433,15 @@ private actor Service {
     }
 
     func refresh(_ id: String) async throws {
-        guard let api = try connectedAPI() else { return }
+        let api = try await ensureConnectedAPI()
         let store = try storage()
-        let snapshot = try await api.event(id)
-        try await store.saveSnapshot(snapshot)
+        do {
+            let snapshot = try await api.event(id)
+            try await store.saveSnapshot(snapshot)
+        } catch let apiError as APIError where apiError.status == 401 {
+            UserDefaults.standard.set(false, forKey: connectedKey)
+            throw apiError
+        }
     }
 
     func observe(_ id: String) async throws {
@@ -415,14 +449,19 @@ private actor Service {
     }
 
     func observe(_ id: String, didUpdate: @escaping @Sendable () async -> Void) async throws {
-        guard let api = try connectedAPI() else { return }
+        let api = try await ensureConnectedAPI()
         let store = try storage()
-        try await store.saveSnapshot(api.event(id))
-        await didUpdate()
-        try await api.stream(id) { checkpoint in
-            if try await store.applyCheckpoint(checkpoint, eventID: id) {
-                await didUpdate()
+        do {
+            try await store.saveSnapshot(api.event(id))
+            await didUpdate()
+            try await api.stream(id) { checkpoint in
+                if try await store.applyCheckpoint(checkpoint, eventID: id) {
+                    await didUpdate()
+                }
             }
+        } catch let apiError as APIError where apiError.status == 401 {
+            UserDefaults.standard.set(false, forKey: connectedKey)
+            throw apiError
         }
     }
 

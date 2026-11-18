@@ -71,7 +71,11 @@ struct CaptureFeature {
                 }
                 return .none
             case .reset:
+                let savedQuestion = state.question
+                let savedCategory = state.category
                 state = State()
+                state.question = savedQuestion
+                state.category = savedCategory
                 return .cancel(id: CancelID.recognition)
             case .load(let data):
                 state.source = data

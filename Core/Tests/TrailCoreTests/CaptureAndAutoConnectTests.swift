@@ -259,6 +259,13 @@ struct CaptureAndAutoConnectTests {
         #expect(midItem.commands.first?.attempt == 0)
         #expect(midItem.commands.first?.lastError == nil)
 
+        // While `reading_photo` is actively running on Mac, `supplyOriginal` must NOT overwrite `command_id` (which would cause `409 duplicate_origin`!)
+        var prematureEdit = StudyInput(selectedText: "Premature manual edit", contextText: nil, contextPayload: directCtx)
+        prematureEdit.selectedText = "Premature manual edit"
+        await #expect(throws: TrailError.self) {
+            try await repo.supplyOriginal(directEventID, input: prematureEdit)
+        }
+
         // Single-call completion acknowledges command, writes extracted selectedText, and cleans local JPEG!
         let cmd2Ready = try #require(try await repo.nextCommand())
         try await repo.acknowledgeDirectPhoto(
@@ -278,13 +285,38 @@ struct CaptureAndAutoConnectTests {
         let finalItem = try #require(finalStudies.first(where: { $0.id == directEventID }))
         #expect(finalItem.revision == 1)
         #expect(finalItem.displayText == "Backward? You have to go forward!")
+
+        // 3. `recoverDuplicateCreate` recovers cleanly if `create_event` ever hits `409 duplicate_origin` after Mac already saved the event
+        let dupPhotoID = UUID().uuidString.lowercased()
+        let dupCtx = PhotoContext(
+            photoId: dupPhotoID, sceneCategory: .sign, imageWidth: 1280, imageHeight: 720,
+            ocrEngine: "none", ocrBlocks: [], selectedBlockIds: []
+        )
+        let dupEventID = try await repo.submit(
+            StudyInput(selectedText: "Local draft", contextText: nil, contextPayload: dupCtx),
+            jpeg: Data("dup-jpeg".utf8),
+            question: nil
+        )
+        try await repo.photoReceived(dupPhotoID)
+        let dupCmd = try #require(try await repo.nextCommand())
+        let remoteSnap = EventSnapshot(
+            event: .init(id: dupEventID, revision: 1, status: "active", masteryRating: 0, learningReason: nil, source: "photo", mode: .comprehension),
+            inputs: [.init(version: 1, selectedText: "Keep clear of the doors.", contextText: nil)],
+            messages: []
+        )
+        try await repo.recoverDuplicateCreate(dupCmd, snapshot: remoteSnap)
+        let recoveredItem = try #require((try await repo.studies()).first(where: { $0.id == dupEventID }))
+        #expect(recoveredItem.revision == 1)
+        #expect(recoveredItem.displayText == "Keep clear of the doors.")
+        #expect(!FileManager.default.fileExists(atPath: tempDir.appending(path: "Photos/\(dupPhotoID).jpg").path))
     }
 
     @MainActor
-    @Test("LibraryFeature automatically connects to Mac in the background and flushes pending work without manual connection UI")
-    func libraryFeatureAutoConnectsAndFlushesOnDemand() async throws {
+    @Test("LibraryFeature automatically connects and also recovers when background 401 cleared persisted connection while state.mac was non-nil; CaptureFeature.reset preserves typed question")
+    func libraryFeatureAutoConnectsAndRecoversFrom401() async throws {
         let connectCalls = LockIsolated(0)
         let flushCalls = LockIsolated(0)
+        let persistedConnected = LockIsolated(false)
 
         let store = Store(initialState: LibraryFeature.State()) {
             LibraryFeature()
@@ -300,9 +332,12 @@ struct CaptureAndAutoConnectTests {
                 observe: { _, _ in },
                 resolveConflict: { _, _, _, _ in },
                 cancelRejected: { _ in },
-                connection: { nil },
+                connection: {
+                    persistedConnected.value ? MacConnection(address: "http://macmini.sgponte:8792") : nil
+                },
                 connect: {
                     connectCalls.withValue { $0 += 1 }
+                    persistedConnected.setValue(true)
                     return MacConnection(address: "http://macmini.sgponte:8792")
                 },
                 watchNetwork: { AsyncStream { $0.finish() } },
@@ -317,5 +352,22 @@ struct CaptureAndAutoConnectTests {
         #expect(connectCalls.value == 1)
         #expect(store.state.mac?.address == "http://macmini.sgponte:8792")
         #expect(flushCalls.value == 1)
+
+        // Simulate a background 401 clearing `connectedKey` while `state.mac` in UI was still non-nil
+        persistedConnected.setValue(false)
+        await store.send(.connectAutomatically).finish()
+        #expect(connectCalls.value == 2)
+        #expect(flushCalls.value == 2)
+
+        // Verify `CaptureFeature.reset` preserves user's typed question & category when returning to camera
+        var capInit = CaptureFeature.State()
+        capInit.question = "这句话为什么不用 ahead？"
+        capInit.category = .game
+        capInit.message = "没识别到英文"
+        let capStore = Store(initialState: capInit) { CaptureFeature() }
+        await capStore.send(.reset).finish()
+        #expect(capStore.state.question == "这句话为什么不用 ahead？")
+        #expect(capStore.state.category == .game)
+        #expect(capStore.state.message == nil)
     }
 }
