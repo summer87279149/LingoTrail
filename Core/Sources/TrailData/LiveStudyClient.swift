@@ -272,8 +272,24 @@ package enum LiveStudyClient {
             retranslateWatchTranscript: { try await service.retranslateWatchTranscript($0) },
             watchVocabulary: { try await service.watchVocabulary() },
             saveWatchVocabulary: { try await service.saveWatchVocabulary($0) },
-            deleteWatchVocabulary: { try await service.deleteWatchVocabulary($0) }
+            deleteWatchVocabulary: { try await service.deleteWatchVocabulary($0) },
+            cachedModelSettings: { Self.readCachedModelSettings() },
+            modelSettings: { try await service.modelSettings() },
+            updateModelSettings: { try await service.updateModelSettings($0) }
         )
+    }
+
+    private static let modelSettingsCacheKey = "LingoTrail.CachedModelSettings.v1"
+
+    fileprivate static func readCachedModelSettings() -> RemoteModelSettings? {
+        guard let data = UserDefaults.standard.data(forKey: modelSettingsCacheKey) else { return nil }
+        return try? APIJSON.decode(RemoteModelSettings.self, from: data)
+    }
+
+    fileprivate static func writeCachedModelSettings(_ settings: RemoteModelSettings) {
+        if let encoded = try? APIJSON.encode(settings) {
+            UserDefaults.standard.set(encoded, forKey: modelSettingsCacheKey)
+        }
     }
 
     private static func networkChanges() -> AsyncStream<Void> {
@@ -348,6 +364,44 @@ private actor Service {
         try await store.retryAfterPairing()
         UserDefaults.standard.set(true, forKey: connectedKey)
         return MacConnection(address: address.absoluteString)
+    }
+
+    func modelSettings() async throws -> RemoteModelSettings {
+        let api: MacAPI
+        do {
+            api = try await ensureConnectedAPI()
+        } catch let err as URLError {
+            throw TrailError.message(Self.connectionError(err))
+        }
+        do {
+            let loaded = try await api.modelSettings()
+            LiveStudyClient.writeCachedModelSettings(loaded)
+            return loaded
+        } catch let apiError as APIError where apiError.status == 401 {
+            UserDefaults.standard.set(false, forKey: connectedKey)
+            throw apiError
+        } catch let err as URLError {
+            throw TrailError.message(Self.connectionError(err))
+        }
+    }
+
+    func updateModelSettings(_ update: RemoteModelSettingsUpdate) async throws -> RemoteModelSettings {
+        let api: MacAPI
+        do {
+            api = try await ensureConnectedAPI()
+        } catch let err as URLError {
+            throw TrailError.message(Self.connectionError(err))
+        }
+        do {
+            let updated = try await api.updateModelSettings(update)
+            LiveStudyClient.writeCachedModelSettings(updated)
+            return updated
+        } catch let apiError as APIError where apiError.status == 401 {
+            UserDefaults.standard.set(false, forKey: connectedKey)
+            throw apiError
+        } catch let err as URLError {
+            throw TrailError.message(Self.connectionError(err))
+        }
     }
 
     func watchRecordings() async throws -> [WatchRecordingItem] {

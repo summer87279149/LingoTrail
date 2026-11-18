@@ -25,6 +25,9 @@ package struct StudyClient: Sendable {
     package var watchVocabulary: @Sendable () async throws -> [WatchVocabularyEntry]
     package var saveWatchVocabulary: @Sendable (WatchVocabularyUpsertDraft) async throws -> [WatchVocabularyEntry]
     package var deleteWatchVocabulary: @Sendable (String) async throws -> [WatchVocabularyEntry]
+    package var cachedModelSettings: @Sendable () -> RemoteModelSettings?
+    package var modelSettings: @Sendable () async throws -> RemoteModelSettings
+    package var updateModelSettings: @Sendable (RemoteModelSettingsUpdate) async throws -> RemoteModelSettings
 
     package init(
         list: @escaping @Sendable () async throws -> [LocalStudy],
@@ -50,7 +53,19 @@ package struct StudyClient: Sendable {
         retranslateWatchTranscript: @escaping @Sendable (String) async throws -> Void = { _ in },
         watchVocabulary: @escaping @Sendable () async throws -> [WatchVocabularyEntry] = { [] },
         saveWatchVocabulary: @escaping @Sendable (WatchVocabularyUpsertDraft) async throws -> [WatchVocabularyEntry] = { _ in [] },
-        deleteWatchVocabulary: @escaping @Sendable (String) async throws -> [WatchVocabularyEntry] = { _ in [] }
+        deleteWatchVocabulary: @escaping @Sendable (String) async throws -> [WatchVocabularyEntry] = { _ in [] },
+        cachedModelSettings: @escaping @Sendable () -> RemoteModelSettings? = { nil },
+        modelSettings: @escaping @Sendable () async throws -> RemoteModelSettings = {
+            RemoteModelSettings(english: "chatgpt-web", siri: "chatgpt-web", siriFollowsEnglish: true, options: [])
+        },
+        updateModelSettings: @escaping @Sendable (RemoteModelSettingsUpdate) async throws -> RemoteModelSettings = { update in
+            RemoteModelSettings(
+                english: update.english ?? "chatgpt-web",
+                siri: update.siri ?? update.english ?? "chatgpt-web",
+                siriFollowsEnglish: update.siri == "",
+                options: []
+            )
+        }
     ) {
         self.list = list
         self.getStudy = getStudy
@@ -76,6 +91,9 @@ package struct StudyClient: Sendable {
         self.watchVocabulary = watchVocabulary
         self.saveWatchVocabulary = saveWatchVocabulary
         self.deleteWatchVocabulary = deleteWatchVocabulary
+        self.cachedModelSettings = cachedModelSettings
+        self.modelSettings = modelSettings
+        self.updateModelSettings = updateModelSettings
     }
 }
 

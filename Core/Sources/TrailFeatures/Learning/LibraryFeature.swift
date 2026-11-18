@@ -8,7 +8,9 @@ struct LibraryFeature {
     struct State {
         @Presents var capture: CaptureFeature.State?
         @Presents var watchRecordings: WatchRecordingsFeature.State?
+        @Presents var settings: SettingsFeature.State?
         var mac: MacConnection?
+        var modelSettings: RemoteModelSettings?
         var studies: [LocalStudy] = []
         var watchRecordingCount = 0
         var hasDueWatchSync = false
@@ -42,8 +44,12 @@ struct LibraryFeature {
         case failed(String)
         case openCapture
         case openWatchRecordings
+        case openSettings
+        case reloadModelSettings
+        case loadedModelSettings(RemoteModelSettings)
         case capture(PresentationAction<CaptureFeature.Action>)
         case watchRecordings(PresentationAction<WatchRecordingsFeature.Action>)
+        case settings(PresentationAction<SettingsFeature.Action>)
         case flush(force: Bool)
         case flushed
         case change(String, CommandDraft)
@@ -68,7 +74,7 @@ struct LibraryFeature {
         BindingReducer()
         Reduce { state, action in
             switch action {
-            case .binding, .capture(.dismiss), .watchRecordings(.dismiss):
+            case .binding, .capture(.dismiss), .watchRecordings(.dismiss), .settings(.dismiss):
                 return .none
             case .clearError:
                 state.error = nil
@@ -77,6 +83,9 @@ struct LibraryFeature {
                 state.isStarted = true
                 state.isFlushing = false
                 state.isConnectingAutomatically = false
+                if state.modelSettings == nil {
+                    state.modelSettings = study.cachedModelSettings()
+                }
                 return .merge(
                     .run { [study] send in
                         if let existing = try? await study.connection() {
@@ -85,6 +94,7 @@ struct LibraryFeature {
                         await send(.reload)
                         await send(.reloadWatchSummary)
                         await send(.connectAutomatically)
+                        await send(.reloadModelSettings)
                         await send(.flush(force: true))
                     },
                     .run { [study] send in
@@ -124,7 +134,16 @@ struct LibraryFeature {
                 state.isConnectingAutomatically = false
                 state.mac = mac
                 guard mac != nil else { return .send(.scheduleRetryIfNeeded) }
-                return .merge(.send(.flush(force: true)), .send(.reloadWatchSummary))
+                return .merge(.send(.flush(force: true)), .send(.reloadWatchSummary), .send(.reloadModelSettings))
+            case .reloadModelSettings:
+                return .run { [study] send in
+                    if let current = try? await study.modelSettings() {
+                        await send(.loadedModelSettings(current))
+                    }
+                }
+            case .loadedModelSettings(let current):
+                state.modelSettings = current
+                return .none
             case .loadedConnection(let mac):
                 state.mac = mac
                 return .none
@@ -200,6 +219,12 @@ struct LibraryFeature {
             case .openWatchRecordings:
                 state.watchRecordings = WatchRecordingsFeature.State()
                 return .none
+            case .openSettings:
+                state.settings = SettingsFeature.State(settings: state.modelSettings ?? study.cachedModelSettings())
+                return .none
+            case .settings(.presented(.delegate(.settingsChanged(let updated)))):
+                state.modelSettings = updated
+                return .none
             case .watchRecordings(.presented(.delegate(.savedWatchStudy(let id)))):
                 state.watchRecordings = nil
                 state.showDiscarded = false
@@ -218,7 +243,7 @@ struct LibraryFeature {
                 state.waitForShortcutSave = false
                 state.shortcutResult = error
                 return .none
-            case .capture, .watchRecordings:
+            case .capture, .watchRecordings, .settings:
                 return .none
             case .flush(let force):
                 guard state.mac != nil, !state.isFlushing,
@@ -295,6 +320,7 @@ struct LibraryFeature {
         }
         .ifLet(\.$capture, action: \.capture) { CaptureFeature() }
         .ifLet(\.$watchRecordings, action: \.watchRecordings) { WatchRecordingsFeature() }
+        .ifLet(\.$settings, action: \.settings) { SettingsFeature() }
     }
 
     private func write(_ operation: @escaping @Sendable () async throws -> Void) -> Effect<Action> {

@@ -204,6 +204,19 @@ public struct TrailRootView: View {
                     }
                     .accessibilityIdentifier("open-watch-recordings")
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        store.send(.openSettings)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "gearshape")
+                            Text(store.modelSettings.map { "设置 · \($0.toolbarBadgeTitle)" } ?? "设置")
+                                .font(.subheadline)
+                        }
+                    }
+                    .accessibilityLabel(store.modelSettings.map { "后端设置，当前为 \($0.toolbarBadgeTitle)" } ?? "后端设置")
+                    .accessibilityIdentifier("open-model-settings")
+                }
             }
             .navigationDestination(for: String.self) { id in
                 if let item = store.studies.first(where: { $0.id == id }) {
@@ -217,6 +230,7 @@ public struct TrailRootView: View {
             }
             .refreshable {
                 await store.send(.connectAutomatically).finish()
+                await store.send(.reloadModelSettings).finish()
                 await store.send(.flush(force: true)).finish()
                 await store.send(.reload).finish()
             }
@@ -227,6 +241,9 @@ public struct TrailRootView: View {
         }
         .sheet(item: $store.scope(state: \.watchRecordings, action: \.watchRecordings)) { watchRecs in
             WatchRecordingsView(store: watchRecs)
+        }
+        .sheet(item: $store.scope(state: \.settings, action: \.settings)) { settingsStore in
+            SettingsView(store: settingsStore)
         }
         .alert("学习记录", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.send(.clearError) } })) {
             Button("好") {}

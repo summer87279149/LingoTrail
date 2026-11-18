@@ -16,6 +16,8 @@ struct APIError: LocalizedError {
         case (_, "vocabulary_limit_exceeded"): "日常词汇最多保存 500 条，请先清理部分旧词。"
         case (_, "vocabulary_term_too_long"): "单个日常词汇不能超过 128 字节。"
         case (_, "vocabulary_note_too_long"): "单条词表说明不能超过 512 字节。"
+        case (_, "unknown_model"): "Mac 上还没有配置这个模型，请刷新列表后再选。"
+        case (_, "gateway_unavailable"): "Mac 的模型网关暂时没有响应，请稍后再试。"
         case (413, _): "内容超过 Mac 接受的大小。"
         case (422, _): "Mac 无法接受这次修改。"
         default: "Mac 暂时无法处理请求。"
@@ -86,6 +88,15 @@ final class MacAPI: Sendable {
         }
         guard health.writable else { throw TrailError.message("Mac 暂时无法写入学习记录。") }
         return health
+    }
+
+    func modelSettings() async throws -> RemoteModelSettings {
+        try await result(RemoteModelSettings.self, for: request("v1/model-settings"))
+    }
+
+    func updateModelSettings(_ update: RemoteModelSettingsUpdate) async throws -> RemoteModelSettings {
+        let body = try APIJSON.encode(update)
+        return try await result(RemoteModelSettings.self, for: request("v1/model-settings", method: "PUT", body: body))
     }
 
     func upload(_ photo: StudyRepository.PhotoUpload) async throws {
