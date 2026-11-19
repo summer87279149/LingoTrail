@@ -192,7 +192,7 @@ private enum SiriResult {
 
     static func clarify() -> Output {
         .result(
-            value: "No English text was passed in 'original'. If English text is visible on the user's current webpage or screen, call ExplainEnglishWithSiriIntent again with that visible English text in 'original'; otherwise ask the user to select or read the English text.",
+            value: "No English text was provided. If English text is visible on the current webpage or screen, call Explain English with LingoTrail again with that visible text; otherwise ask the person to select or read the English text.",
             dialog: "Please select or read the English sentence on the page you want LingoTrail to explain."
         ) {
             EmptyView()
