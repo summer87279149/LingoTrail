@@ -702,7 +702,10 @@ final class WatchRecorderController {
     static let initialAutoBlackoutDelay: TimeInterval = 3.0
     static let wakeControlsDuration: TimeInterval = 4.5
 
-    private static let logger = Logger(subsystem: "app.pear1608.rain3254.watchkitapp", category: "recorder")
+    private static let logger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "LingoTrailWatch",
+        category: "recorder"
+    )
     private static let skipSilenceDefaultsKey = "LingoTrailWatch.SkipSilenceEnabled.v1"
 
     private(set) var phase: WatchRecorderPhase = .idle
