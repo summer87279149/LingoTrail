@@ -23,11 +23,22 @@
   ],
   "files": [
     { "kind": "folder", "path": "LingoTrail", "target-membership": [ "LingoTrail" ] },
+    { "kind": "folder", "path": "WatchComplication", "target-membership": [ "RecordingComplication" ] },
+    { "kind": "folder", "path": "WatchShared", "target-membership": [ "LingoTrailWatch", "RecordingComplication" ] },
     { "kind": "folder", "path": "LingoTrailWatch", "target-membership": [ "LingoTrailWatch" ] },
     {
       "kind": "group",
       "name": "Products",
       "children": [
+        {
+          "path": "<PRODUCTS>/RecordingComplication.appex",
+          "id": "000000000000000000000140",
+          "type": "wrapper.app-extension",
+          "index": false,
+          "target-membership": [
+            { "build-phase": "id:000000000000000000000201", "code-sign-on-copy": true },
+          ],
+        },
         { "path": "<PRODUCTS>/LingoTrail.app", "id": "000000000000000000000120", "type": "wrapper.application", "index": false },
         {
           "path": "<PRODUCTS>/LingoTrailWatch.app",
@@ -46,14 +57,51 @@
   ],
   "targets": [
     {
+      "name": "RecordingComplication",
+      "id": "000000000000000300000000",
+      "product": "Products/RecordingComplication.appex",
+      "product-type": "app-extension",
+      "build-phases": [ "compile-sources", "frameworks", "resources" ],
+      "build-settings": {
+        "APPLICATION_EXTENSION_API_ONLY": "YES",
+        "CODE_SIGN_IDENTITY[config=ReleaseWildcard][sdk=watchos*]": "Apple Development: Luan Bui Thanh (3HATJ8J2H2)",
+        "CODE_SIGN_STYLE[config=ReleaseWildcard]": "Manual",
+        "CURRENT_PROJECT_VERSION": "1",
+        "DEVELOPMENT_TEAM[config=ReleaseWildcard]": "6NKN76VPQQ",
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "INFOPLIST_FILE": "WatchComplicationInfo.plist",
+        "INFOPLIST_KEY_CFBundleDisplayName": "快速录音",
+        "LD_RUNPATH_SEARCH_PATHS": [ "$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks" ],
+        "LINGOTRAIL_IPHONE_BUNDLE_IDENTIFIER[config=ReleaseWildcard]": "com.summer.lingotrail",
+        "MARKETING_VERSION": "1.0",
+        "PRODUCT_BUNDLE_IDENTIFIER": "$(LINGOTRAIL_IPHONE_BUNDLE_IDENTIFIER).watchkitapp.record",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "PROVISIONING_PROFILE_SPECIFIER[config=ReleaseWildcard][sdk=watchos*]": "02cc630c-87ae-421b-910f-11905764f4c6",
+        "SDKROOT": "watchos",
+        "SKIP_INSTALL": "YES",
+        "SUPPORTED_PLATFORMS": "watchos watchsimulator",
+        "SWIFT_VERSION": "5.0",
+        "TARGETED_DEVICE_FAMILY": "4",
+        "WATCHOS_DEPLOYMENT_TARGET": "27.0",
+      },
+    },
+    {
       "name": "LingoTrailWatch",
       "id": "000000000000000200000000",
       "product": "Products/LingoTrailWatch.app",
+      "dependencies": [ "RecordingComplication" ],
       "product-type": "application",
       "build-phases": [
         "compile-sources",
         "frameworks",
         "resources",
+        {
+          "kind": "copy",
+          "id": "000000000000000000000201",
+          "name": "Embed Watch Complication",
+          "bundle-base-path": "contents-directory",
+          "relative-path": "PlugIns",
+        },
       ],
       "build-settings": {
         "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",

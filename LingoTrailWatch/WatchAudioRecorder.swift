@@ -739,6 +739,7 @@ final class WatchRecorderController {
     private var autoBlackoutTask: Task<Void, Never>?
     private var sessionOffsetMs: Int64 = 0
     private var nextSegmentIndex: Int = 0
+    private(set) var isFinishing = false
     private var isRequestingPermission = false
     private var interruptionObserver: NSObjectProtocol?
     private var mediaResetObserver: NSObjectProtocol?
@@ -948,8 +949,8 @@ final class WatchRecorderController {
             isBlackoutStealth = true
             autoBlackoutTask?.cancel()
             autoBlackoutTask = nil
-        } else if !effectiveReduced && isActivelyRecording && !isBlackoutStealth {
-            refreshElapsedOnce()
+        } else if !effectiveReduced && isActivelyRecording {
+            wakeControlsTemporarily()
         }
         updateDisplayTimerState()
     }
@@ -1004,8 +1005,16 @@ final class WatchRecorderController {
         refreshElapsedOnce()
     }
 
+    func openFromWatchFace() {
+        switch phase {
+        case .idle: startNewSession()
+        case .recording: wakeControlsTemporarily()
+        case .paused, .interrupted: resume()
+        }
+    }
+
     func startNewSession() {
-        guard !isRequestingPermission else { return }
+        guard phase == .idle, !isFinishing, !isRequestingPermission else { return }
         statusMessage = nil
         let newSessionID = UUID().uuidString.lowercased()
         sessionOffsetMs = 0
@@ -1033,7 +1042,7 @@ final class WatchRecorderController {
     }
 
     func resume() {
-        guard !isRequestingPermission else { return }
+        guard !isFinishing, !isRequestingPermission else { return }
         let sessionId: String
         switch phase {
         case .paused(let sid), .interrupted(let sid, _):
@@ -1076,6 +1085,7 @@ final class WatchRecorderController {
     }
 
     func stopSession() {
+        guard !isFinishing, !isRequestingPermission else { return }
         let wasRecording: Bool
         switch phase {
         case .recording:
@@ -1087,6 +1097,7 @@ final class WatchRecorderController {
         }
 
         phase = .idle
+        statusMessage = nil
         isBlackoutStealth = false
         isSilenceDormant = false
         store?.saveSessionState(nil)
@@ -1350,6 +1361,7 @@ final class WatchRecorderController {
         notifyOthers: Bool,
         afterStop: (@MainActor () -> Void)? = nil
     ) {
+        isFinishing = true
         autoBlackoutTask?.cancel()
         autoBlackoutTask = nil
         isBlackoutStealth = false
@@ -1378,7 +1390,8 @@ final class WatchRecorderController {
             notifyOthers: notifyOthers
         ) { [weak self] next in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.captureGeneration == gen else { return }
+                self.isFinishing = false
                 if let next {
                     self.sessionOffsetMs = next.nextOffsetMs
                     self.nextSegmentIndex = next.nextIndex
