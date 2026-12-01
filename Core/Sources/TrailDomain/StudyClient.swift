@@ -15,6 +15,8 @@ package struct StudyClient: Sendable {
     package var connect: @Sendable () async throws -> MacConnection
     package var watchNetwork: @Sendable () -> AsyncStream<Void>
     package var watchAudioEvents: @Sendable () -> AsyncStream<Void>
+    package var cachedWatchRecordings: @Sendable () async throws -> [WatchRecordingItem]
+    package var cachedWatchTranscript: @Sendable (String) async throws -> WatchTranscriptDocument?
     package var watchRecordings: @Sendable () async throws -> [WatchRecordingItem]
     package var watchTranscript: @Sendable (String) async throws -> WatchTranscriptDocument
     package var selectWatchTranscript: @Sendable (WatchSelectionDraft) async throws -> String
@@ -48,6 +50,8 @@ package struct StudyClient: Sendable {
         connect: @escaping @Sendable () async throws -> MacConnection,
         watchNetwork: @escaping @Sendable () -> AsyncStream<Void>,
         watchAudioEvents: @escaping @Sendable () -> AsyncStream<Void>,
+        cachedWatchRecordings: @escaping @Sendable () async throws -> [WatchRecordingItem] = { [] },
+        cachedWatchTranscript: @escaping @Sendable (String) async throws -> WatchTranscriptDocument? = { _ in nil },
         watchRecordings: @escaping @Sendable () async throws -> [WatchRecordingItem],
         watchTranscript: @escaping @Sendable (String) async throws -> WatchTranscriptDocument,
         selectWatchTranscript: @escaping @Sendable (WatchSelectionDraft) async throws -> String,
@@ -104,6 +108,8 @@ package struct StudyClient: Sendable {
         self.connect = connect
         self.watchNetwork = watchNetwork
         self.watchAudioEvents = watchAudioEvents
+        self.cachedWatchRecordings = cachedWatchRecordings
+        self.cachedWatchTranscript = cachedWatchTranscript
         self.watchRecordings = watchRecordings
         self.watchTranscript = watchTranscript
         self.selectWatchTranscript = selectWatchTranscript

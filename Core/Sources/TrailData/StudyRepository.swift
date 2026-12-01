@@ -1031,6 +1031,29 @@ actor StudyRepository {
         }
     }
 
+    func cachedRecordingList() throws -> [WatchRecordingItem] {
+        guard let json = try db.read("SELECT value FROM settings WHERE key='watch_recordings'", map: { $0.text(0) }).first ?? nil else { return [] }
+        return try APIJSON.decode([WatchRecordingItem].self, from: Data(json.utf8))
+    }
+
+    func cacheRecordingList(_ items: [WatchRecordingItem]) throws {
+        let json = String(decoding: try APIJSON.encode(items), as: UTF8.self)
+        try db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('watch_recordings', ?)", [.text(json)])
+    }
+
+    func cachedTranscript(_ fileID: String) throws -> WatchTranscriptDocument? {
+        guard let json = try db.read("SELECT document FROM watch_reading_cache WHERE file_id=?", [.text(fileID)], map: { $0.text(0) }).first ?? nil else { return nil }
+        return try APIJSON.decode(WatchTranscriptDocument.self, from: Data(json.utf8))
+    }
+
+    func cacheTranscript(_ document: WatchTranscriptDocument) throws {
+        let json = String(decoding: try APIJSON.encode(document), as: UTF8.self)
+        try db.transaction {
+            try db.execute("INSERT OR REPLACE INTO watch_reading_cache(file_id, document) VALUES (?, ?)", [.text(document.fileId), .text(json)])
+            try db.execute("DELETE FROM watch_reading_cache WHERE rowid NOT IN (SELECT rowid FROM watch_reading_cache ORDER BY rowid DESC LIMIT 12)")
+        }
+    }
+
     func cachedVocabulary() throws -> [WatchVocabularyEntry] {
         try db.read("""
             SELECT id, term, note, created_at_ms, updated_at_ms
@@ -1079,6 +1102,7 @@ actor StudyRepository {
 
     private static let schema = """
         PRAGMA foreign_keys = ON;
+        CREATE TABLE IF NOT EXISTS watch_reading_cache (file_id TEXT NOT NULL UNIQUE, document TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS local_studies (
             id TEXT PRIMARY KEY, input_json BLOB NOT NULL, question TEXT, created_at_ms INTEGER NOT NULL,

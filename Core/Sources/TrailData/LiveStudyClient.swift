@@ -263,6 +263,8 @@ package enum LiveStudyClient {
             connect: { try await service.connect() },
             watchNetwork: networkChanges,
             watchAudioEvents: { WatchEventBroadcaster.shared.stream() },
+            cachedWatchRecordings: { try await service.cachedWatchRecordings() },
+            cachedWatchTranscript: { try await service.storage().cachedTranscript($0) },
             watchRecordings: { try await service.watchRecordings() },
             watchTranscript: { try await service.watchTranscript($0) },
             selectWatchTranscript: { try await service.selectWatchTranscript($0) },
@@ -321,6 +323,8 @@ package enum LiveStudyClient {
 }
 
 private actor Service {
+    private var recordingListRequest: Task<[WatchRecordingItem], Error>?
+    private var lastRecordingList: [WatchRecordingItem]?
     private var repository: StudyRepository?
     private var cachedAPI: (namespace: String, client: MacAPI)?
     private var isFlushing = false
@@ -420,25 +424,30 @@ private actor Service {
         }
     }
 
-    func watchRecordings() async throws -> [WatchRecordingItem] {
+    func cachedWatchRecordings() async throws -> [WatchRecordingItem] {
         let store = try storage()
+        let cached: [WatchRecordingItem]
+        if let lastRecordingList { cached = lastRecordingList }
+        else { cached = (try? await store.cachedRecordingList()) ?? [] }
+        return Self.addLocalAudio(try await store.localAudioRecords(), to: cached)
+    }
+
+    func watchRecordings() async throws -> [WatchRecordingItem] {
+        if let recordingListRequest { return try await recordingListRequest.value }
+        let request = Task { try await fetchRecordingList() }
+        recordingListRequest = request
+        defer { recordingListRequest = nil }
+        return try await request.value
+    }
+
+    private func fetchRecordingList() async throws -> [WatchRecordingItem] {
+        let store = try storage()
+        let remoteList = try await ensureConnectedAPI().audioFiles()
         let localRecords = try await store.localAudioRecords()
         let localByID = Dictionary(uniqueKeysWithValues: localRecords.map { ($0.fileId, $0) })
-
-        var remoteList: [MacAPI.RemoteIntakeStatus] = []
-        if let api = try? await ensureConnectedAPI() {
-            remoteList = (try? await api.audioFiles()) ?? []
-        }
-
-        let refreshedLocal = localRecords
-        let refreshedLocalByID = localByID
-
         var merged: [WatchRecordingItem] = []
-        var seen: Set<String> = []
-
         for remote in remoteList {
-            seen.insert(remote.fileId)
-            let loc = refreshedLocalByID[remote.fileId] ?? localByID[remote.fileId]
+            let loc = localByID[remote.fileId]
             merged.append(WatchRecordingItem(
                 fileId: remote.fileId,
                 sessionId: remote.sessionId ?? loc?.sessionId,
@@ -459,7 +468,17 @@ private actor Service {
             ))
         }
 
-        for loc in refreshedLocal where !seen.contains(loc.fileId) {
+        if lastRecordingList != merged {
+            try await store.cacheRecordingList(merged)
+            lastRecordingList = merged
+        }
+        return Self.addLocalAudio(localRecords, to: merged)
+    }
+
+    private static func addLocalAudio(_ local: [StudyRepository.LocalAudioRecord], to remote: [WatchRecordingItem]) -> [WatchRecordingItem] {
+        let seen = Set(remote.map(\.fileId))
+        var merged = remote
+        for loc in local where !seen.contains(loc.fileId) {
             merged.append(WatchRecordingItem(
                 fileId: loc.fileId,
                 sessionId: loc.sessionId,
@@ -489,7 +508,9 @@ private actor Service {
         } catch let err as URLError {
             throw TrailError.message(Self.connectionError(err))
         }
-        return try await api.transcript(fileId)
+        let document = try await api.transcript(fileId)
+        try? await storage().cacheTranscript(document)
+        return document
     }
 
     func retryWatchTranscription(_ fileId: String) async throws {
@@ -585,40 +606,7 @@ private actor Service {
     }
 
     func selectWatchTranscript(_ draft: WatchSelectionDraft) async throws -> String {
-        let store = try storage()
-        let candidateID = try await store.enqueueWatchSelection(draft)
-        if let api = try? await ensureConnectedAPI() {
-            let pendingAll = try await store.pendingWatchSelections()
-            if let pending = pendingAll.first(where: { $0.candidateId == candidateID }) {
-                do {
-                    let receipt = try await api.selectTranscript(pending)
-                    try await store.acknowledgeWatchSelection(candidateID, revision: receipt.resultingRevision)
-                    if let snapshot = try? await api.event(candidateID) {
-                        try await store.saveSnapshot(snapshot)
-                    }
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    let apiError = error as? APIError
-                    if apiError?.status == 401 {
-                        UserDefaults.standard.set(false, forKey: connectedKey)
-                    }
-                    let needsAttention = [401, 409, 413, 422].contains(apiError?.status ?? 0)
-                    let message = apiError?.localizedDescription
-                        ?? (error as? TrailError)?.localizedDescription
-                        ?? (error as? URLError).map(Self.connectionError)
-                        ?? "Mac 暂时无法连接，手机已保留所选片段。"
-                    try? await store.rememberWatchSelectionFailure(
-                        candidateID,
-                        attempt: pending.attempt,
-                        message: message,
-                        code: apiError?.status == 401 ? "unpaired" : apiError?.code,
-                        needsAttention: needsAttention
-                    )
-                }
-            }
-        }
-        return candidateID
+        try await storage().enqueueWatchSelection(draft)
     }
 
     func flush(force: Bool) async throws {

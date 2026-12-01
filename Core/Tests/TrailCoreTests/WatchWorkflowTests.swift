@@ -130,7 +130,7 @@ struct WatchWorkflowTests {
     }
 
     @MainActor
-    @Test("WatchRecordingsFeature prioritizes bookmarked unit, merges contiguous segments, and submits chosen study mode")
+    @Test("Opening a transcript selects nothing; tapping toggles or extends adjacent sentences for study")
     func featureBookmarkPriorityMergeAndSubmit() async throws {
         let doc = WatchTranscriptDocument(
             fileId: "11111111-2222-4333-8444-555555555555",
@@ -182,14 +182,19 @@ struct WatchWorkflowTests {
         }
 
         await store.send(.selectRecording(doc.fileId)).finish()
-        // Auto-selects the bookmarked unit (index 1) first!
+        // Bookmarks mark a location. Only a tap selects a sentence.
         #expect(store.state.bookmarkedUnits.map(\.unitId) == ["v1-u1"])
+        #expect(store.state.selectedStartIndex == nil)
+        await store.send(.tapUnit(1)).finish()
+        await store.send(.tapUnit(1)).finish()
+        #expect(store.state.selectedStartIndex == nil)
+        await store.send(.tapUnit(1)).finish()
         #expect(store.state.selectedStartIndex == 1)
         #expect(store.state.selectedEndIndex == 1)
         #expect(store.state.mode == StudyMode.comprehension)
 
         // Merge next adjacent unit (index 2)
-        await store.send(.mergeNext).finish()
+        await store.send(.tapUnit(2)).finish()
         #expect(store.state.selectedStartIndex == 1)
         #expect(store.state.selectedEndIndex == 2)
         #expect(store.state.mergedSelectedText == "We can tap into their experience right away. That will save us two weeks.")
@@ -205,6 +210,12 @@ struct WatchWorkflowTests {
         #expect(sent?.firstUnitId == "v1-u1")
         #expect(sent?.lastUnitId == "v1-u2")
         #expect(sent?.mode == .correction)
+        #expect(store.state.savedStudyID == expectedEventID)
+        #expect(store.state.activeTranscript?.fileId == doc.fileId)
+        #expect(store.state.selectedStartIndex == nil)
+        await store.send(.closeTranscript).finish()
+        await store.send(.loadedTranscript(doc, preserveSelection: true)).finish()
+        #expect(store.state.activeTranscript == nil)
     }
 
     @Test("Watch audio uploads and transcript selections apply exponential backoff, stop on 409/422 needs_attention, and order discard after pending Watch creation")
@@ -492,10 +503,10 @@ struct WatchWorkflowTests {
             )
         }
 
-        // 1. Open recording while translation is still running -> Chinese utterance auto-selects `.expression` mode!
+        // 1. Open recording while translation is still running -> open in reading mode.
         await store.send(.selectRecording(fileID)).finish()
         #expect(store.state.isTranslationRunning == true)
-        #expect(store.state.mode == .expression)
+        #expect(store.state.selectedStartIndex == nil)
 
         // Select unit 1 before contextual translation finishes
         await store.send(.tapUnit(1)).finish()
@@ -524,4 +535,31 @@ struct WatchWorkflowTests {
         #expect(sent.selectedText.contains("He probably still has a burp stuck."))
         #expect(sent.contextText?.contains("Why's Doudou crying again?") == true)
     }
+    @Test("Recording previews and recent transcripts survive a cold launch; older reading copies are evicted")
+    func offlineReadingCache() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let repo = try StudyRepository(directory: folder)
+        let row = WatchRecordingItem(
+            fileId: "12", sessionId: "session", byteCount: 128, createdAtMs: 1,
+            segmentStartMs: 0, segmentEndMs: 2_000, bookmarksMs: [], localPendingUpload: false,
+            macState: "processed", transcriptionState: "completed", translationState: "completed",
+            latestTranscriptVersion: 1, previewText: "早上好", previewEnglish: "Good morning.", error: nil
+        )
+        try await repo.cacheRecordingList([row])
+        for i in 0...12 {
+            let doc = WatchTranscriptDocument(
+                fileId: String(i), transcriptVersion: 1, recordingSessionId: "session",
+                segmentStartMs: 0, segmentEndMs: 2_000, bookmarksMs: [], asrEngine: "test",
+                asrVersion: "1", translationState: "completed", units: []
+            )
+            try await repo.cacheTranscript(doc)
+        }
+        let reopened = try StudyRepository(directory: folder)
+        #expect(try await reopened.cachedRecordingList() == [row])
+        #expect(try await reopened.cachedTranscript("0") == nil)
+        #expect(try await reopened.cachedTranscript("1") != nil)
+        #expect(try await reopened.cachedTranscript("12")?.recordingSessionId == "session")
+    }
+
 }

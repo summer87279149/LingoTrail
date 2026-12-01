@@ -13,7 +13,7 @@ struct LibraryFeature {
         var mac: MacConnection?
         var modelSettings: RemoteModelSettings?
         var studies: [LocalStudy] = []
-        var watchRecordingCount = 0
+        var recordingList: [WatchRecordingItem] = []
         var hasDueWatchSync = false
         var navigation: [String] = []
         var pendingNavigation: String?
@@ -39,12 +39,13 @@ struct LibraryFeature {
         case loadedStudies([LocalStudy])
         case updatedSingleStudy(LocalStudy)
         case reloadWatchSummary
-        case loadedWatchSummary(count: Int, hasDue: Bool)
+        case loadedWatchSummary([WatchRecordingItem], hasDue: Bool)
         case watchDueUpdated(Bool)
         case scheduleRetryIfNeeded
         case failed(String)
         case openCapture
         case openWatchRecordings
+        case openWatchRecording(String)
         case openSettings
         case openVocabularyLibrary
         case reloadModelSettings
@@ -96,6 +97,9 @@ struct LibraryFeature {
                             await send(.loadedConnection(existing))
                         }
                         await send(.reload)
+                        if let cached = try? await study.cachedWatchRecordings(), !cached.isEmpty {
+                            await send(.loadedWatchSummary(cached, hasDue: false))
+                        }
                         await send(.reloadWatchSummary)
                         await send(.connectAutomatically)
                         await send(.reloadModelSettings)
@@ -180,13 +184,13 @@ struct LibraryFeature {
                 return .run { [study] send in
                     let due = (try? await study.hasDueWatchWork()) == true
                     if let recs = try? await study.watchRecordings() {
-                        await send(.loadedWatchSummary(count: recs.count, hasDue: due))
+                        await send(.loadedWatchSummary(recs, hasDue: due))
                     } else {
                         await send(.watchDueUpdated(due))
                     }
                 }
-            case let .loadedWatchSummary(count, hasDue):
-                state.watchRecordingCount = count
+            case let .loadedWatchSummary(items, hasDue):
+                state.recordingList = items
                 state.hasDueWatchSync = hasDue
                 return .send(.scheduleRetryIfNeeded)
             case .watchDueUpdated(let hasDue):
@@ -220,8 +224,14 @@ struct LibraryFeature {
             case .openCapture:
                 state.capture = CaptureFeature.State()
                 return .none
+            case .openWatchRecording(let fileID):
+                state.watchRecordings = WatchRecordingsFeature.State(recordings: state.recordingList)
+                return .send(.watchRecordings(.presented(.selectRecording(fileID))))
+            case .watchRecordings(.presented(.loadedRecordings(let items))):
+                state.recordingList = items
+                return .none
             case .openWatchRecordings:
-                state.watchRecordings = WatchRecordingsFeature.State()
+                state.watchRecordings = WatchRecordingsFeature.State(recordings: state.recordingList)
                 return .none
             case .openSettings:
                 state.settings = SettingsFeature.State(settings: state.modelSettings ?? study.cachedModelSettings())
@@ -242,7 +252,9 @@ struct LibraryFeature {
             case .settings(.presented(.delegate(.settingsChanged(let updated)))):
                 state.modelSettings = updated
                 return .none
-            case .watchRecordings(.presented(.delegate(.savedWatchStudy(let id)))):
+            case .watchRecordings(.presented(.delegate(.savedWatchStudy))):
+                return .merge(.send(.reload), .send(.flush(force: true)), .send(.connectAutomatically))
+            case .watchRecordings(.presented(.delegate(.openStudy(let id)))):
                 state.watchRecordings = nil
                 state.showDiscarded = false
                 state.pendingNavigation = id

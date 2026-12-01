@@ -167,6 +167,7 @@ public struct TrailRootView: View {
         NavigationStack(path: $store.navigation) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 25) {
+                    recordingsSection
                     collection
                 }
                 .frame(maxWidth: 650)
@@ -192,18 +193,6 @@ public struct TrailRootView: View {
                 .background(.bar)
             }
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        store.send(.openWatchRecordings)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "applewatch.radiowaves.left.and.right")
-                            Text(store.watchRecordingCount > 0 ? "手表录音(\(store.watchRecordingCount))" : "手表录音")
-                                .font(.subheadline)
-                        }
-                    }
-                    .accessibilityIdentifier("open-watch-recordings")
-                }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         store.send(.openVocabularyLibrary)
@@ -222,7 +211,7 @@ public struct TrailRootView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "gearshape")
-                            Text(store.modelSettings.map { "设置 · \($0.toolbarBadgeTitle)" } ?? "设置")
+                            Text("设置")
                                 .font(.subheadline)
                         }
                     }
@@ -251,7 +240,7 @@ public struct TrailRootView: View {
         .fullScreenCover(item: $store.scope(state: \.capture, action: \.capture)) { capture in
             captureWithSiriContext(capture)
         }
-        .sheet(item: $store.scope(state: \.watchRecordings, action: \.watchRecordings)) { watchRecs in
+        .fullScreenCover(item: $store.scope(state: \.watchRecordings, action: \.watchRecordings)) { watchRecs in
             WatchRecordingsView(store: watchRecs)
         }
         .sheet(item: $store.scope(state: \.settings, action: \.settings)) { settingsStore in
@@ -278,6 +267,44 @@ public struct TrailRootView: View {
                 .appEntityIdentifier(EntityIdentifier(for: SiriStudyTarget.self, identifier: id))
         } else {
             CaptureView(store: capture)
+        }
+    }
+
+    private var recordingsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                store.send(.openWatchRecordings)
+            } label: {
+                HStack {
+                    Label("手表录音", systemImage: "waveform")
+                        .font(.title2.weight(.semibold))
+                    Spacer()
+                    Text("全部").font(.subheadline)
+                    Image(systemName: "chevron.right").font(.caption)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("open-watch-recordings")
+
+            if let latest = store.recordingList.first {
+                Button {
+                    if latest.canOpenTranscript { store.send(.openWatchRecording(latest.fileId)) }
+                    else { store.send(.openWatchRecordings) }
+                } label: {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(Date(timeIntervalSince1970: Double(latest.createdAtMs) / 1000), format: .dateTime.month().day().hour().minute())
+                            .font(.caption).foregroundStyle(.secondary)
+                        Text(latest.previewText?.nonBlank ?? "查看最近录音").font(.headline).lineLimit(2)
+                        if let english = latest.previewEnglish?.nonBlank { Text(english).font(.subheadline).foregroundStyle(.secondary).lineLimit(1) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+                    .background(TrailStyle.surface, in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("open-latest-recording")
+            }
         }
     }
 
