@@ -4,7 +4,6 @@ import TrailDomain
 
 struct VocabularyLibraryView: View {
     @Bindable var store: StoreOf<VocabularyLibraryFeature>
-    @Environment(\.dismiss) private var dismiss
 
     private let kindFilters: [(id: String, title: String)] = [
         ("all", "全部"),
@@ -16,46 +15,58 @@ struct VocabularyLibraryView: View {
     ]
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+        let selectionBinding = Binding<String?>(
+            get: { store.selectedItemID },
+            set: { store.send(.selectItem($0)) }
+        )
+
+        NavigationSplitView {
+            List(selection: selectionBinding) {
+                Section {
                     filterHeader
+                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 8, trailing: 16))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+
                     if let offlineHint = store.offlineHint, !store.items.isEmpty {
                         offlineBanner(offlineHint)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                     }
-                    contentList
+
+                    contentRows
                 }
-                .frame(maxWidth: 650)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
-                .frame(maxWidth: .infinity)
             }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
             .background(TrailStyle.paper)
             .navigationTitle(store.items.isEmpty ? "词库" : "词库 (\(store.items.count))")
-            .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $store.searchQuery, prompt: "搜单词、短语或中文释义")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("完成") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .primaryAction) {
                     Button {
                         store.send(.reload)
                     } label: {
                         Label("刷新", systemImage: "arrow.clockwise")
                     }
                 }
-            }
-            .navigationDestination(
-                item: Binding(
-                    get: { store.selectedItemID },
-                    set: { store.send(.selectItem($0)) }
-                )
-            ) { itemID in
-                detailView(for: itemID)
+                .visibilityPriority(.high)
             }
             .refreshable {
                 await store.send(.reload).finish()
+            }
+        } detail: {
+            if let itemID = store.selectedItemID {
+                detailView(for: itemID)
+            } else {
+                ContentUnavailableView {
+                    Label("选择一个词条", systemImage: "books.vertical")
+                } description: {
+                    Text("从左侧挑一个词条，查看沉淀用法与真实遇见它的学习原句。")
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(TrailStyle.paper)
             }
         }
         .tint(TrailStyle.accent)
@@ -86,11 +97,16 @@ struct VocabularyLibraryView: View {
                         Text(filter.title)
                             .font(.subheadline.weight(isSelected ? .semibold : .regular))
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
+                            .padding(.vertical, 6)
                             .background(
-                                isSelected ? TrailStyle.accent : TrailStyle.surface,
+                                isSelected ? TrailStyle.primaryActionFill : TrailStyle.surface,
                                 in: Capsule()
                             )
+                            .overlay {
+                                if !isSelected {
+                                    Capsule().strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 1)
+                                }
+                            }
                             .foregroundStyle(isSelected ? Color.white : TrailStyle.ink)
                     }
                     .buttonStyle(.plain)
@@ -117,10 +133,11 @@ struct VocabularyLibraryView: View {
     }
 
     @ViewBuilder
-    private var contentList: some View {
+    private var contentRows: some View {
         if store.isLoading && store.items.isEmpty {
             ProgressView("正在读取词库…")
                 .frame(maxWidth: .infinity, minHeight: 120)
+                .listRowBackground(Color.clear)
         } else if store.items.isEmpty, let offlineHint = store.offlineHint {
             VStack(alignment: .leading, spacing: 10) {
                 Text("暂时连不上 Mac")
@@ -136,6 +153,8 @@ struct VocabularyLibraryView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .trailCard()
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
         } else if store.items.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 Text("词库目前为空")
@@ -147,6 +166,8 @@ struct VocabularyLibraryView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .trailCard()
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
         } else if store.filteredItems.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Text("没有匹配的词条")
@@ -157,48 +178,37 @@ struct VocabularyLibraryView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .trailCard()
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
         } else {
-            LazyVStack(spacing: 10) {
-                ForEach(store.filteredItems) { item in
-                    Button {
-                        store.send(.selectItem(item.id))
-                    } label: {
-                        VStack(alignment: .leading, spacing: 7) {
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text(item.canonicalExpression)
-                                    .font(.system(.title3, design: .serif).weight(.semibold))
-                                    .foregroundStyle(TrailStyle.ink)
-                                    .multilineTextAlignment(.leading)
-                                Spacer()
-                                Text(item.kindTitle)
-                                    .font(.caption.weight(.medium))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(TrailStyle.paper, in: Capsule())
-                                    .foregroundStyle(TrailStyle.accent)
-                            }
-                            if let summary = item.senseSummary?.nonBlank {
-                                Text(summary)
-                                    .font(.subheadline)
-                                    .foregroundStyle(TrailStyle.ink.opacity(0.88))
-                                    .multilineTextAlignment(.leading)
-                            }
-                            HStack(spacing: 6) {
-                                Text("原句遇见 \(item.encounterCount) 次 · 关联学习 \(item.relatedEventCount) 条")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .trailCard()
+            ForEach(store.filteredItems) { item in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(item.canonicalExpression)
+                            .font(.system(.title3, design: .serif).weight(.semibold))
+                            .foregroundStyle(TrailStyle.ink)
+                            .multilineTextAlignment(.leading)
+                        Spacer()
+                        Text(item.kindTitle)
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(TrailStyle.accentSoft, in: Capsule())
+                            .foregroundStyle(TrailStyle.forest)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("vocab-item-\(item.canonicalExpression)")
+                    if let summary = item.senseSummary?.nonBlank {
+                        Text(summary)
+                            .font(.subheadline)
+                            .foregroundStyle(TrailStyle.ink.opacity(0.88))
+                            .multilineTextAlignment(.leading)
+                    }
+                    Text("原句遇见 \(item.encounterCount) 次 · 关联学习 \(item.relatedEventCount) 条")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
+                .padding(.vertical, 4)
+                .tag(item.id)
+                .accessibilityIdentifier("vocab-item-\(item.canonicalExpression)")
             }
         }
     }
@@ -219,8 +229,8 @@ struct VocabularyLibraryView: View {
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 4)
-                                .background(TrailStyle.paper, in: Capsule())
-                                .foregroundStyle(TrailStyle.accent)
+                                .background(TrailStyle.accentSoft, in: Capsule())
+                                .foregroundStyle(TrailStyle.forest)
                         }
                         Text("原句真实遇见 \(detail.item.encounterCount) 次 · 共关联 \(detail.item.relatedEventCount) 条学习记录")
                             .font(.subheadline)
@@ -261,8 +271,8 @@ struct VocabularyLibraryView: View {
                                             .font(.caption.weight(.semibold))
                                             .padding(.horizontal, 8)
                                             .padding(.vertical, 3)
-                                            .background(TrailStyle.surface, in: Capsule())
-                                            .foregroundStyle(TrailStyle.accent)
+                                            .background(TrailStyle.accentSoft, in: Capsule())
+                                            .foregroundStyle(TrailStyle.forest)
                                         Text(occ.originTitle)
                                             .font(.caption)
                                             .padding(.horizontal, 8)
@@ -324,9 +334,8 @@ struct VocabularyLibraryView: View {
                     .trailCard()
                 }
             }
-            .frame(maxWidth: 650)
-            .padding(20)
-            .frame(maxWidth: .infinity)
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(TrailStyle.paper)
         .navigationTitle(summaryItem?.canonicalExpression ?? "词条详情")

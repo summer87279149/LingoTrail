@@ -16,14 +16,22 @@ struct WatchVocabularySheet: View {
                         .accessibilityIdentifier("vocab-term-field")
                     TextField("备注或英文写法（选填）", text: $store.newVocabNote)
                         .accessibilityIdentifier("vocab-note-field")
-                    Button("添加词汇") { store.send(.addSingleVocabulary) }
-                        .disabled(store.isSavingVocabulary || store.newVocabTerm.nonBlank == nil)
-                        .accessibilityIdentifier("save-single-vocab")
+                    Button {
+                        store.send(.addSingleVocabulary)
+                    } label: {
+                        Label("添加词汇", systemImage: "plus.circle")
+                    }
+                    .disabled(store.isSavingVocabulary || store.newVocabTerm.nonBlank == nil)
+                    .accessibilityIdentifier("save-single-vocab")
                 } footer: { Text("例如添加宝宝的小名，帮助 Mac 听准称呼。") }
 
                 Section {
-                    Button("从文件导入", systemImage: "doc") { isFileImporterPresented = true }
-                        .accessibilityIdentifier("upload-vocab-file")
+                    Button {
+                        isFileImporterPresented = true
+                    } label: {
+                        Label("从文件导入", systemImage: "doc")
+                    }
+                    .accessibilityIdentifier("upload-vocab-file")
                     DisclosureGroup("粘贴多行文字", isExpanded: $isBulkPasteExpanded) {
                         TextField("每行一个词，可在冒号后写备注", text: $store.bulkVocabText, axis: .vertical)
                             .lineLimit(3...8)
@@ -50,9 +58,11 @@ struct WatchVocabularySheet: View {
             .navigationTitle("日常词汇表")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
                         store.send(.closeVocabulary)
+                    } label: {
+                        Label("完成", systemImage: "checkmark")
                     }
                     .accessibilityIdentifier("close-watch-vocabulary")
                 }
@@ -80,5 +90,7 @@ struct WatchVocabularySheet: View {
                 }
             }
         }
+        .tint(TrailStyle.accent)
+        .presentationDragIndicator(.visible)
     }
 }

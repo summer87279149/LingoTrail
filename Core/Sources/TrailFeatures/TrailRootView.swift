@@ -9,10 +9,16 @@ import TrailDomain
 @MainActor
 public struct TrailRootView: View {
     private static let applicationStore = Store(initialState: LibraryFeature.State()) { LibraryFeature() }
-    @Bindable private var store = Self.applicationStore
+    @Bindable private var store: StoreOf<LibraryFeature>
     @Environment(\.scenePhase) private var scenePhase
 
-    public init() {}
+    public init() {
+        self.store = Self.applicationStore
+    }
+
+    init(store: StoreOf<LibraryFeature>) {
+        self.store = store
+    }
 
     public static func activateBackgroundBridges() {
         LiveStudyClient.activateWatchBridge()
@@ -164,90 +170,26 @@ public struct TrailRootView: View {
     }
 
     public var body: some View {
-        NavigationStack(path: $store.navigation) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 25) {
-                    recordingsSection
-                    collection
-                }
-                .frame(maxWidth: 650)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
-                .frame(maxWidth: .infinity)
+        TabView(selection: $store.selectedTab) {
+            Tab("学习", systemImage: "text.book.closed.fill", value: LibraryFeature.AppTab.studies) {
+                studiesTab
             }
-            .background(TrailStyle.paper)
-            .navigationTitle("LingoTrail")
-            .safeAreaInset(edge: .bottom) {
-                Button { store.send(.openCapture) } label: {
-                    Image(systemName: "camera.fill")
-                        .font(.system(size: 28, weight: .semibold))
-                        .frame(width: 68, height: 68)
-                        .foregroundStyle(TrailStyle.forest)
-                        .background(TrailStyle.lime, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("拍照")
-                .accessibilityIdentifier("open-capture")
-                .padding(.vertical, 8)
-                .frame(maxWidth: .infinity)
-                .background(.bar)
-            }
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        store.send(.openVocabularyLibrary)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "books.vertical")
-                            Text("词库")
-                                .font(.subheadline)
-                        }
-                    }
-                    .accessibilityLabel("词库")
-                    .accessibilityIdentifier("open-vocabulary-library")
 
-                    Button {
-                        store.send(.openSettings)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "gearshape")
-                            Text("设置")
-                                .font(.subheadline)
-                        }
-                    }
-                    .accessibilityLabel(store.modelSettings.map { "后端设置，当前为 \($0.toolbarBadgeTitle)" } ?? "后端设置")
-                    .accessibilityIdentifier("open-model-settings")
-                }
+            Tab("录音", systemImage: "waveform", value: LibraryFeature.AppTab.recordings) {
+                WatchRecordingsView(store: store.scope(state: \.watchTab, action: \.watchTab))
             }
-            .navigationDestination(for: String.self) { id in
-                if let item = store.studies.first(where: { $0.id == id }) {
-                    if #available(iOS 27.3, macOS 27.3, *) {
-                        StudyDetailView(item: item, isPaired: store.mac != nil, store: store)
-                            .appEntityIdentifier(EntityIdentifier(for: SiriStudyTarget.self, identifier: item.id))
-                    } else {
-                        StudyDetailView(item: item, isPaired: store.mac != nil, store: store)
-                    }
-                }
-            }
-            .refreshable {
-                await store.send(.connectAutomatically).finish()
-                await store.send(.reloadModelSettings).finish()
-                await store.send(.flush(force: true)).finish()
-                await store.send(.reload).finish()
+
+            Tab("词库", systemImage: "books.vertical.fill", value: LibraryFeature.AppTab.vocabulary) {
+                VocabularyLibraryView(store: store.scope(state: \.vocabularyTab, action: \.vocabularyTab))
             }
         }
+        .tabViewStyle(.sidebarAdaptable)
         .tint(TrailStyle.accent)
         .fullScreenCover(item: $store.scope(state: \.capture, action: \.capture)) { capture in
             captureWithSiriContext(capture)
         }
-        .fullScreenCover(item: $store.scope(state: \.watchRecordings, action: \.watchRecordings)) { watchRecs in
-            WatchRecordingsView(store: watchRecs)
-        }
         .sheet(item: $store.scope(state: \.settings, action: \.settings)) { settingsStore in
             SettingsView(store: settingsStore)
-        }
-        .sheet(item: $store.scope(state: \.vocabularyLibrary, action: \.vocabularyLibrary)) { vocabStore in
-            VocabularyLibraryView(store: vocabStore)
         }
         .alert("学习记录", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.send(.clearError) } })) {
             Button("好") {}
@@ -257,6 +199,197 @@ public struct TrailRootView: View {
         .task(id: scenePhase == .active) {
             if scenePhase == .active { await store.send(.start).finish() }
         }
+    }
+
+    private var studiesTab: some View {
+        let selectionBinding = Binding<String?>(
+            get: { store.selectedStudyID },
+            set: { store.send(.selectStudy($0)) }
+        )
+        return NavigationSplitView {
+            List(selection: selectionBinding) {
+                if store.searchQuery.trimmed.isEmpty,
+                   !store.showDiscarded,
+                   let latest = store.recordingList.first {
+                    Section {
+                        latestRecordingCard(latest)
+                    } header: {
+                        Text("手表近况")
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                    .listRowBackground(Color.clear)
+                }
+
+                Section {
+                    sourceFilterBar
+                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 8, trailing: 16))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+
+                    let items = store.filteredStudies
+                    if store.isLoading && store.studies.isEmpty {
+                        ProgressView("正在读取学习记录…")
+                            .frame(maxWidth: .infinity, minHeight: 88)
+                            .listRowBackground(Color.clear)
+                    } else if items.isEmpty {
+                        emptyStudiesCard
+                            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    } else {
+                        ForEach(items) { item in
+                            studyRow(item)
+                                .tag(item.id)
+                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                    if item.isDiscarded {
+                                        Button {
+                                            store.send(.change(item.id, .init(type: .restore)))
+                                        } label: {
+                                            Label("恢复", systemImage: "arrow.uturn.backward")
+                                        }
+                                        .tint(TrailStyle.accent)
+                                    } else {
+                                        Button(role: .destructive) {
+                                            store.send(.change(item.id, .init(type: .discard)))
+                                        } label: {
+                                            Label("放弃", systemImage: "eye.slash")
+                                        }
+                                    }
+                                }
+                        }
+                    }
+                } header: {
+                    Text(store.showDiscarded ? "已放弃的学习" : "最近学习")
+                }
+            }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(TrailStyle.paper)
+            .navigationTitle(store.showDiscarded ? "已放弃" : "学习")
+            .searchable(text: $store.searchQuery, prompt: "搜原句、来源或问题")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        store.send(.openSettings)
+                    } label: {
+                        Label("设置", systemImage: "gearshape")
+                    }
+                    .accessibilityLabel(store.modelSettings.map { "后端设置，当前为 \($0.toolbarBadgeTitle)" } ?? "后端设置")
+                    .accessibilityIdentifier("open-model-settings")
+                }
+                .visibilityPriority(.high)
+
+                ToolbarOverflowMenu {
+                    Button {
+                        store.send(.binding(.set(\.showDiscarded, !store.showDiscarded)))
+                    } label: {
+                        Label(
+                            store.showDiscarded ? "返回学习列表" : "查看已放弃",
+                            systemImage: store.showDiscarded ? "text.book.closed" : "eye.slash"
+                        )
+                    }
+
+                    Button {
+                        store.send(.connectAutomatically)
+                        store.send(.flush(force: true))
+                        store.send(.reload)
+                    } label: {
+                        Label("立即同步", systemImage: "arrow.clockwise")
+                    }
+                }
+            }
+            .refreshable {
+                await store.send(.connectAutomatically).finish()
+                await store.send(.reloadModelSettings).finish()
+                await store.send(.flush(force: true)).finish()
+                await store.send(.reload).finish()
+            }
+            .overlay(alignment: .bottomTrailing) {
+                FloatingCameraButton {
+                    store.send(.openCapture)
+                }
+                .padding(.trailing, 20)
+                .padding(.bottom, 16)
+            }
+        } detail: {
+            if let id = store.selectedStudyID,
+               let item = store.studies.first(where: { $0.id == id }) {
+                if #available(iOS 27.3, macOS 27.3, *) {
+                    StudyDetailView(item: item, isPaired: store.mac != nil, store: store)
+                        .appEntityIdentifier(EntityIdentifier(for: SiriStudyTarget.self, identifier: item.id))
+                } else {
+                    StudyDetailView(item: item, isPaired: store.mac != nil, store: store)
+                }
+            } else {
+                ContentUnavailableView {
+                    Label("选择一条学习记录", systemImage: "text.book.closed")
+                } description: {
+                    Text("从左侧挑一条记录看讲解，或点按钮拍下眼前的英文。")
+                } actions: {
+                    Button {
+                        store.send(.openCapture)
+                    } label: {
+                        Label("拍照学习", systemImage: "camera.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(TrailStyle.paper)
+            }
+        }
+    }
+
+    private var sourceFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(LibraryFeature.StudySourceFilter.allCases) { filter in
+                    let isSelected = store.sourceFilter == filter
+                    Button {
+                        store.send(.binding(.set(\.sourceFilter, filter)))
+                    } label: {
+                        Text(filter.title)
+                            .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 6)
+                            .background(
+                                isSelected ? TrailStyle.primaryActionFill : TrailStyle.surface,
+                                in: Capsule()
+                            )
+                            .overlay {
+                                if !isSelected {
+                                    Capsule().strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 1)
+                                }
+                            }
+                            .foregroundStyle(isSelected ? Color.white : TrailStyle.ink)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var emptyStudiesCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !store.searchQuery.trimmed.isEmpty || store.sourceFilter != .all {
+                Text("没有匹配的学习记录")
+                    .font(.headline)
+                    .foregroundStyle(TrailStyle.ink)
+                Text("换个关键词，或切换来源筛选试试。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(store.showDiscarded ? "还没有放弃的学习" : "这里会显示你的提问")
+                    .font(.headline)
+                    .foregroundStyle(TrailStyle.ink)
+                if !store.showDiscarded {
+                    Text("Mac 离线时，照片和问题会先留在手机里。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .trailCard()
     }
 
     @ViewBuilder
@@ -270,83 +403,57 @@ public struct TrailRootView: View {
         }
     }
 
-    private var recordingsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Button {
-                store.send(.openWatchRecordings)
-            } label: {
-                HStack {
-                    Label("手表录音", systemImage: "waveform")
-                        .font(.title2.weight(.semibold))
-                    Spacer()
-                    Text("全部").font(.subheadline)
-                    Image(systemName: "chevron.right").font(.caption)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("open-watch-recordings")
-
-            if let latest = store.recordingList.first {
-                Button {
-                    if latest.canOpenTranscript { store.send(.openWatchRecording(latest.fileId)) }
-                    else { store.send(.openWatchRecordings) }
-                } label: {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(Date(timeIntervalSince1970: Double(latest.createdAtMs) / 1000), format: .dateTime.month().day().hour().minute())
-                            .font(.caption).foregroundStyle(.secondary)
-                        Text(latest.previewText?.nonBlank ?? "查看最近录音").font(.headline).lineLimit(2)
-                        if let english = latest.previewEnglish?.nonBlank { Text(english).font(.subheadline).foregroundStyle(.secondary).lineLimit(1) }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
-                    .background(TrailStyle.surface, in: RoundedRectangle(cornerRadius: 12))
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("open-latest-recording")
-            }
-        }
-    }
-
-    private var collection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(store.showDiscarded ? "已放弃" : "最近学习")
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(TrailStyle.ink)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
-                Button(store.showDiscarded ? "返回学习列表" : "已放弃") {
-                    store.send(.binding(.set(\.showDiscarded, !store.showDiscarded)))
-                }
-                .font(.subheadline)
-                .frame(minHeight: 44)
-            }
-            let items = store.studies.filter {
-                store.showDiscarded ? $0.isDiscarded : (!$0.isDiscarded && $0.snapshot?.event.status != "archived")
-            }
-            if store.isLoading {
-                ProgressView().frame(maxWidth: .infinity, minHeight: 80)
-            } else if items.isEmpty {
-                VStack(alignment: .leading, spacing: 7) {
-                    Text(store.showDiscarded ? "还没有放弃的学习" : "这里会显示你的提问")
-                        .font(.headline)
-                    if !store.showDiscarded {
-                        Text("Mac 离线时，照片和问题会先留在手机里。")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .trailCard()
+    private func latestRecordingCard(_ latest: WatchRecordingItem) -> some View {
+        Button {
+            if latest.canOpenTranscript {
+                store.send(.openWatchRecording(latest.fileId))
             } else {
-                LazyVStack(spacing: 10) {
-                    ForEach(items) { item in
-                        NavigationLink(value: item.id) { studyRow(item) }
-                            .buttonStyle(.plain)
+                store.send(.openWatchRecordings)
+            }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "waveform")
+                    .font(.title3.weight(.semibold))
+                    .frame(width: 40, height: 40)
+                    .foregroundStyle(TrailStyle.forest)
+                    .background(TrailStyle.accentSoft, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(Date(timeIntervalSince1970: Double(latest.createdAtMs) / 1000), format: .dateTime.month().day().hour().minute())
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("去录音")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(TrailStyle.accent)
+                    }
+                    if let chinese = latest.previewText?.nonBlank {
+                        Text(chinese)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if let english = latest.previewEnglish?.nonBlank {
+                        Text(english)
+                            .font(.headline)
+                            .foregroundStyle(TrailStyle.ink)
+                            .lineLimit(1)
+                    } else if latest.previewText?.nonBlank == nil {
+                        Text("查看最近手表录音")
+                            .font(.headline)
+                            .foregroundStyle(TrailStyle.ink)
                     }
                 }
+                Image(systemName: "chevron.forward")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .trailCard()
         }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("open-latest-recording")
     }
 
     private func studyRow(_ item: LocalStudy) -> some View {
@@ -355,27 +462,66 @@ public struct TrailRootView: View {
         case "siri": "sparkles"
         default: "text.below.photo"
         }
-        return HStack(spacing: 13) {
+        let sourceTitle: String = switch item.resolvedSource {
+        case "watch": "手表"
+        case "siri": "Siri"
+        default: "拍照"
+        }
+        return HStack(spacing: 12) {
             Image(systemName: iconName)
-                .font(.system(size: 18, weight: .medium))
-                .frame(width: 40, height: 40)
-                .foregroundStyle(TrailStyle.accent)
-                .background(TrailStyle.accent.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
-            VStack(alignment: .leading, spacing: 5) {
-                Text(item.displayText).font(.headline).foregroundStyle(TrailStyle.ink).lineLimit(2)
-                if item.commands.contains(where: { $0.state == "needs_attention" }) {
-                    Text("需要处理").font(.caption).foregroundStyle(.red)
-                } else if item.revision == nil {
-                    Text("已暂存，等待 Mac").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Text(Date(timeIntervalSince1970: Double(item.createdAtMs) / 1_000), format: .dateTime.month().day())
-                        .font(.caption).foregroundStyle(.secondary)
+                .font(.system(size: 17, weight: .semibold))
+                .frame(width: 36, height: 36)
+                .foregroundStyle(TrailStyle.forest)
+                .background(TrailStyle.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.displayText)
+                    .font(.headline)
+                    .foregroundStyle(TrailStyle.ink)
+                    .lineLimit(2)
+                HStack(spacing: 6) {
+                    Text(sourceTitle)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(TrailStyle.accentSoft, in: Capsule())
+                        .foregroundStyle(TrailStyle.forest)
+
+                    if item.commands.contains(where: { $0.state == "needs_attention" }) {
+                        Text("需要处理").font(.caption).foregroundStyle(.red)
+                    } else if item.revision == nil {
+                        Text("已暂存，等待 Mac").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text(Date(timeIntervalSince1970: Double(item.createdAtMs) / 1_000), format: .dateTime.month().day())
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
-            Spacer(minLength: 8)
-            Image(systemName: "chevron.forward")
-                .font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
         }
-        .trailCard()
+        .padding(.vertical, 3)
     }
+}
+
+#Preview("外屏窄屏 (Compact)") {
+    TrailRootView(
+        store: Store(initialState: LibraryFeature.State(
+            studies: [],
+            isLoading: false
+        )) {
+            LibraryFeature()
+        }
+    )
+    .environment(\.horizontalSizeClass, .compact)
+}
+
+#Preview("内屏宽屏 (Regular)") {
+    TrailRootView(
+        store: Store(initialState: LibraryFeature.State(
+            studies: [],
+            isLoading: false
+        )) {
+            LibraryFeature()
+        }
+    )
+    .environment(\.horizontalSizeClass, .regular)
 }

@@ -54,32 +54,52 @@ struct StudyDetailView: View {
                         .disabled(item.commands.last?.draft.type == .restore)
                 }
             }
-            .frame(maxWidth: 650)
-            .padding(20)
-            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(TrailStyle.paper)
-        .navigationTitle("这次学习")
+        .navigationTitle("学习详情")
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button("查看词库", systemImage: "books.vertical") {
-                        store.send(.openVocabularyLibrary)
-                    }
-                    if !item.isDiscarded {
-                        Button("修改原文", systemImage: "pencil") { beginEditing() }
-                            .disabled(!canEditOriginal)
-                        Button("移到已放弃", systemImage: "eye.slash") { send(.init(type: .discard)) }
-                    }
-                    Button("刷新", systemImage: "arrow.clockwise") {
-                        store.send(.connectAutomatically)
-                        if item.revision != nil { store.send(.refresh(item.id)) }
-                        store.send(.flush(force: true))
-                    }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    store.send(.openCapture)
                 } label: {
-                    Label("学习操作", systemImage: "ellipsis.circle")
+                    Label("再拍一张", systemImage: "camera.fill")
+                }
+            }
+            .visibilityPriority(.high)
+
+            ToolbarOverflowMenu {
+                Button {
+                    store.send(.openVocabularyLibrary)
+                } label: {
+                    Label("查看词库", systemImage: "books.vertical")
+                }
+
+                if !item.isDiscarded {
+                    Button {
+                        beginEditing()
+                    } label: {
+                        Label("修改原文", systemImage: "pencil")
+                    }
+                    .disabled(!canEditOriginal)
+
+                    Button(role: .destructive) {
+                        send(.init(type: .discard))
+                    } label: {
+                        Label("移到已放弃", systemImage: "eye.slash")
+                    }
+                }
+
+                Button {
+                    store.send(.connectAutomatically)
+                    if item.revision != nil { store.send(.refresh(item.id)) }
+                    store.send(.flush(force: true))
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
                 }
             }
         }
@@ -92,9 +112,15 @@ struct StudyDetailView: View {
                 .navigationTitle("修改原文")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("取消") { editOriginal = false } }
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button {
+                            editOriginal = false
+                        } label: {
+                            Label("取消", systemImage: "xmark")
+                        }
+                    }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("保存") {
+                        Button {
                             guard let text = editedOriginal.nonBlank else { return }
                             var input = item.latestInput
                             input.selectedText = text
@@ -105,11 +131,15 @@ struct StudyDetailView: View {
                                 send(.init(type: .replaceInput, input: input))
                             }
                             editOriginal = false
+                        } label: {
+                            Label("保存", systemImage: "checkmark")
                         }
                         .disabled(editedOriginal.nonBlank == nil)
                     }
                 }
             }
+            .tint(TrailStyle.accent)
+            .presentationDragIndicator(.visible)
         }
         .task(id: shouldObserveLiveStream) {
             if shouldObserveLiveStream {
@@ -117,7 +147,9 @@ struct StudyDetailView: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            bottomActions
+            if canContinue {
+                promptBar
+            }
         }
         .refreshable {
             await store.send(.connectAutomatically).finish()
@@ -167,7 +199,7 @@ struct StudyDetailView: View {
     }
 
     private var sourceCard: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 10) {
             Label(sourceLabelText, systemImage: sourceIconName)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(TrailStyle.accent)
@@ -239,10 +271,10 @@ struct StudyDetailView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                .foregroundStyle(TrailStyle.accent)
+                .foregroundStyle(TrailStyle.forest)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(TrailStyle.surface, in: RoundedRectangle(cornerRadius: 8))
+                .background(TrailStyle.accentSoft, in: RoundedRectangle(cornerRadius: 8))
             }
             if item.revision == nil {
                 if let failure = item.commands.first(where: { $0.state == "queued" && $0.lastError != nil })?.lastError {
@@ -319,7 +351,7 @@ struct StudyDetailView: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.subheadline)
-                                .foregroundStyle(TrailStyle.accent.opacity(0.8))
+                                .foregroundStyle(TrailStyle.forest.opacity(0.85))
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("移出词库 \(occ.canonicalExpression)")
@@ -327,10 +359,10 @@ struct StudyDetailView: View {
                     }
                     .padding(.horizontal, 11)
                     .padding(.vertical, 7)
-                    .background(TrailStyle.lime.opacity(0.28), in: RoundedRectangle(cornerRadius: 10))
+                    .background(TrailStyle.lime, in: RoundedRectangle(cornerRadius: 10))
                     .overlay(
                         RoundedRectangle(cornerRadius: 10)
-                            .strokeBorder(TrailStyle.accent.opacity(0.45), lineWidth: 1)
+                            .strokeBorder(TrailStyle.accent.opacity(0.55), lineWidth: 1)
                     )
                 }
             }
@@ -539,25 +571,25 @@ struct StudyDetailView: View {
                             if let gloss = cand.shortGloss?.nonBlank {
                                 Text("· " + gloss)
                                     .font(.caption)
-                                    .foregroundStyle(isAdded ? TrailStyle.forest.opacity(0.85) : .secondary)
+                                    .foregroundStyle(isAdded ? TrailStyle.forest.opacity(0.9) : .secondary)
                                     .lineLimit(1)
                             }
                             if isAdded {
                                 Image(systemName: "xmark")
                                     .font(.caption2.weight(.bold))
-                                    .foregroundStyle(TrailStyle.accent)
+                                    .foregroundStyle(TrailStyle.forest)
                             }
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
                         .background(
-                            isAdded ? TrailStyle.lime.opacity(0.35) : TrailStyle.surface,
+                            isAdded ? TrailStyle.lime : TrailStyle.paper,
                             in: Capsule()
                         )
                         .overlay(
                             Capsule()
                                 .strokeBorder(
-                                    isAdded ? TrailStyle.accent : Color.secondary.opacity(0.28),
+                                    isAdded ? TrailStyle.accent : Color(uiColor: .separator).opacity(0.55),
                                     lineWidth: 1
                                 )
                         )
@@ -663,38 +695,20 @@ struct StudyDetailView: View {
         followUpFocused = true
     }
 
-    private var bottomActions: some View {
-        HStack(alignment: .bottom, spacing: 10) {
-            Button { store.send(.openCapture) } label: {
-                Image(systemName: "camera.fill")
-                    .font(.system(size: 20, weight: .semibold))
-                    .frame(width: 50, height: 50)
-                    .foregroundStyle(TrailStyle.forest)
-                    .background(TrailStyle.lime, in: Circle())
-            }
-            .accessibilityLabel("再拍一张")
-            .buttonStyle(.plain)
-            if canContinue {
-                prompt
-            } else {
-                Spacer()
-            }
-        }
-        .frame(maxWidth: 650)
-        .padding(.horizontal, 20)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity)
-        .background(.bar)
-    }
-
-    private var prompt: some View {
+    private var promptBar: some View {
         HStack(alignment: .bottom, spacing: 10) {
             TextField("接着问…", text: $followUp, axis: .vertical)
                 .focused($followUpFocused)
                 .lineLimit(1...4)
                 .padding(.horizontal, 12)
+                .padding(.vertical, 10)
                 .frame(minHeight: 44)
-                .background(TrailStyle.surface, in: RoundedRectangle(cornerRadius: 12))
+                .background(TrailStyle.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
             Button {
                 if let question = followUp.nonBlank, let version = item.snapshot?.currentInput?.version {
                     let last = answers.last(where: { $0.role == "assistant" && $0.inputVersion == version })
@@ -709,12 +723,15 @@ struct StudyDetailView: View {
             } label: {
                 Label("发送追问", systemImage: "arrow.up.circle.fill")
                     .labelStyle(.iconOnly)
-                    .font(.system(size: 28, weight: .medium))
+                    .font(.system(size: 30, weight: .medium))
                     .frame(width: 44, height: 44)
             }
             .disabled(followUp.nonBlank == nil || savingFollowUp)
         }
-
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
     }
 
     private func send(_ draft: CommandDraft) { store.send(.change(item.id, draft)) }

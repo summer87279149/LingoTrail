@@ -42,9 +42,8 @@ struct CaptureView: View {
                             .foregroundStyle(.red)
                     }
                 }
-                .frame(maxWidth: 650)
-                .padding(20)
-                .frame(maxWidth: .infinity)
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .background(TrailStyle.paper)
             .scrollDismissesKeyboard(.interactively)
@@ -52,37 +51,38 @@ struct CaptureView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(store.message != nil ? "返回相机" : "关闭") {
-                        if store.message != nil { store.send(.reset) } else { dismiss() }
-                    }
-                    .disabled(store.isSaving || store.isRecognizing)
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(store.directModelVision ? "大模型直接识图：开" : "大模型直接识图：关") {
-                        store.send(.setDirectModelVision(!store.directModelVision))
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .disabled(store.isSaving || store.isRecognizing)
-                }
-            }
-            .safeAreaInset(edge: .bottom) {
-                if store.preview != nil && store.message != nil && !store.isSaving {
                     Button {
-                        store.send(.submit)
+                        if store.message != nil { store.send(.reset) } else { dismiss() }
                     } label: {
-                        if store.isSaving {
-                            ProgressView().tint(.white)
-                        } else {
+                        Label(store.message != nil ? "返回相机" : "关闭", systemImage: store.message != nil ? "camera" : "xmark")
+                    }
+                    .disabled(store.isSaving || store.isRecognizing)
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        store.send(.setDirectModelVision(!store.directModelVision))
+                    } label: {
+                        Label(
+                            store.directModelVision ? "AI 识图" : "本地识字",
+                            systemImage: store.directModelVision ? "sparkles" : "text.viewfinder"
+                        )
+                    }
+                    .accessibilityLabel("大模型直接识图")
+                    .accessibilityValue(store.directModelVision ? "开启" : "关闭")
+                    .disabled(store.isSaving || store.isRecognizing)
+                }
+                .visibilityPriority(.high)
+                if store.preview != nil && store.message != nil && !store.isSaving {
+                    ToolbarItem(placement: .topBarPinnedTrailing) {
+                        Button {
+                            store.send(.submit)
+                        } label: {
                             Label("提交学习", systemImage: "arrow.up")
                         }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(store.isSaving || store.isRecognizing)
                     }
-                    .buttonStyle(TrailPrimaryButton())
-                    .disabled(store.isSaving || store.isRecognizing)
-                    .frame(maxWidth: 650)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 7)
-                    .frame(maxWidth: .infinity)
-                    .background(.bar)
+                    .visibilityPriority(.high)
                 }
             }
         }
@@ -94,9 +94,11 @@ struct CaptureView: View {
         VStack(alignment: .leading, spacing: 10) {
             PhotoCanvas(photo: image, selection: store.selection) { first, last in store.send(.select(first, last)) }
             if store.directModelVision {
-                EmptyView()
+                Text("当前开启「大模型直接识图」，将发低清小图给大模型直接读图讲解。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             } else if image.words.isEmpty {
-                Text(image.recognitionFailed ? "本地识别失败。可手动输入原文，或点右上角开启「大模型直接识图」。" : "没识别到英文。可在下面手动输入，或点右上角开启「大模型直接识图」。")
+                Text(image.recognitionFailed ? "本地识别失败。可手动输入原文，或点右上角开启「AI 识图」。" : "没识别到英文。可在下面手动输入，或点右上角开启「AI 识图」。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             } else {

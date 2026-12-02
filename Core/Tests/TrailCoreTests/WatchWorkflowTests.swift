@@ -562,4 +562,98 @@ struct WatchWorkflowTests {
         #expect(try await reopened.cachedTranscript("12")?.recordingSessionId == "session")
     }
 
+    @Test("LibraryFeature switches across three tabs, filters studies, and keeps watch transcript open when jumping to study")
+    @MainActor
+    func threeTabNavigationAndWatchReadingContinuity() async throws {
+        let photoStudy = LocalStudy(
+            id: "photo-1",
+            input: StudyInput(selectedText: "tap into the reservoir", contextText: "water pipe analogy", sourceTitle: "Book"),
+            question: "why tap into?",
+            createdAtMs: 1000,
+            revision: 1,
+            snapshot: nil,
+            source: "photo",
+            mode: .comprehension
+        )
+        let watchStudy = LocalStudy(
+            id: "watch-1",
+            input: StudyInput(selectedText: "这个是正方形\nIt's a square.", contextText: nil),
+            question: nil,
+            createdAtMs: 2000,
+            revision: 1,
+            snapshot: nil,
+            source: "watch",
+            mode: .expression
+        )
+        let doc = WatchTranscriptDocument(
+            fileId: "rec-1",
+            transcriptVersion: 1,
+            recordingSessionId: "s-1",
+            segmentStartMs: 0,
+            segmentEndMs: 30_000,
+            bookmarksMs: [],
+            asrEngine: "whisper",
+            asrVersion: "1",
+            translationState: "completed",
+            units: [
+                WatchTranscriptUnit(unitId: "u0", index: 0, startMs: 0, endMs: 2000, text: "这是什么呀？", idiomaticEnglish: "What's this?", speakerLabel: nil, engineScore: nil, nearBookmark: false),
+                WatchTranscriptUnit(unitId: "u1", index: 1, startMs: 3000, endMs: 5000, text: "这个是正方形", idiomaticEnglish: "It's a square.", speakerLabel: nil, engineScore: nil, nearBookmark: false),
+            ]
+        )
+        let recItem = WatchRecordingItem(
+            fileId: "rec-1", sessionId: "s-1", byteCount: 1000, createdAtMs: 2000,
+            segmentStartMs: 0, segmentEndMs: 30_000, bookmarksMs: [], localPendingUpload: false,
+            macState: "completed", transcriptionState: "completed", translationState: "completed",
+            latestTranscriptVersion: 1, previewText: "这个是正方形", previewEnglish: "It's a square.", error: nil
+        )
+        let store = Store(initialState: LibraryFeature.State(studies: [watchStudy, photoStudy], isLoading: false)) {
+            LibraryFeature()
+        } withDependencies: {
+            $0.continuousClock = ImmediateClock()
+            $0.study = StudyClient(
+                list: { [watchStudy, photoStudy] },
+                getStudy: { id in [watchStudy, photoStudy].first(where: { $0.id == id }) },
+                submit: { _, _, _ in "" },
+                enqueue: { _, _, _ in },
+                supplyOriginal: { _, _ in },
+                flush: { _ in },
+                refresh: { _ in },
+                observe: { _, _ in },
+                resolveConflict: { _, _, _, _ in },
+                cancelRejected: { _ in },
+                connection: { MacConnection(address: "http://macmini.sgponte:8792") },
+                connect: { MacConnection(address: "http://macmini.sgponte:8792") },
+                watchNetwork: { AsyncStream { $0.finish() } },
+                watchAudioEvents: { AsyncStream { $0.finish() } },
+                watchRecordings: { [recItem] },
+                watchTranscript: { _ in doc },
+                selectWatchTranscript: { _ in "watch-1" }
+            )
+        }
+
+        // Source filter & search on studies tab
+        await store.send(.set(\.sourceFilter, .photo)).finish()
+        #expect(store.state.filteredStudies.map(\.id) == ["photo-1"])
+        await store.send(.set(\.sourceFilter, .all)).finish()
+        await store.send(.set(\.searchQuery, "square")).finish()
+        #expect(store.state.filteredStudies.map(\.id) == ["watch-1"])
+        await store.send(.set(\.searchQuery, "")).finish()
+
+        // Open watch recording in Recordings tab
+        await store.send(.openWatchRecording("rec-1")).finish()
+        #expect(store.state.selectedTab == .recordings)
+        #expect(store.state.watchTab.openedFileID == "rec-1")
+        #expect(store.state.watchTab.activeTranscript?.units.count == 2)
+
+        // Tap unit, submit, then open saved study — switches to Studies tab while preserving watch reading state
+        await store.send(.watchTab(.tapUnit(1))).finish()
+        await store.send(.watchTab(.submitSelection)).finish()
+        #expect(store.state.watchTab.savedStudyID == "watch-1")
+        await store.send(.watchTab(.openSavedStudy)).finish()
+        #expect(store.state.selectedTab == .studies)
+        #expect(store.state.selectedStudyID == "watch-1")
+        #expect(store.state.watchTab.openedFileID == "rec-1")
+        #expect(store.state.watchTab.activeTranscript?.fileId == "rec-1")
+    }
+
 }

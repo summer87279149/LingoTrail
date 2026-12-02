@@ -7,6 +7,7 @@ struct MarkdownAnswer: View {
     var onAddSelection: ((String) -> Void)? = nil
     var onAskFollowUp: ((String) -> Void)? = nil
     @State private var selectionBridge = MarkdownSelectionBridge()
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         let _ = selectionBridge.update(
@@ -19,15 +20,7 @@ struct MarkdownAnswer: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var hasContextMenu: Bool {
-        onAddSelection != nil || onAskFollowUp != nil
-    }
-
     private var config: MarkdownRenderConfig {
-        guard hasContextMenu else { return Self.sharedConfig }
-        if onAddSelection != nil && onAskFollowUp != nil {
-            return Self.selectableConfig
-        }
         var items: [TextContextMenuItem] = []
         if onAddSelection != nil {
             items.append(TextContextMenuItem(id: "add-to-learning", title: "加入学习"))
@@ -35,18 +28,25 @@ struct MarkdownAnswer: View {
         if onAskFollowUp != nil {
             items.append(TextContextMenuItem(id: "ask-followup", title: "追问这词"))
         }
-        return Self.makeConfig(menuItems: items)
+        return Self.makeConfig(menuItems: items, dynamicTypeSize: dynamicTypeSize)
     }
 
-    private static let sharedConfig: MarkdownRenderConfig = makeConfig(menuItems: [])
-    private static let selectableConfig: MarkdownRenderConfig = makeConfig(menuItems: [
-        TextContextMenuItem(id: "add-to-learning", title: "加入学习"),
-        TextContextMenuItem(id: "ask-followup", title: "追问这词")
-    ])
+    private static func makeConfig(
+        menuItems: [TextContextMenuItem],
+        dynamicTypeSize: DynamicTypeSize
+    ) -> MarkdownRenderConfig {
+        let traitCollection = UITraitCollection(
+            preferredContentSizeCategory: uiContentSizeCategory(from: dynamicTypeSize)
+        )
+        let body = streamingTextFonts(textStyle: .body, baseSize: 17, weight: .regular, traitCollection: traitCollection)
+        let heading = streamingTextFonts(textStyle: .title3, baseSize: 20, weight: .semibold, traitCollection: traitCollection)
+        let h1Font = streamingTextFonts(textStyle: .title1, baseSize: 26, weight: .semibold, traitCollection: traitCollection)
+        let h2Font = streamingTextFonts(textStyle: .title2, baseSize: 22, weight: .semibold, traitCollection: traitCollection)
+        let tableFont = streamingTextFonts(textStyle: .footnote, baseSize: 13, weight: .regular, traitCollection: traitCollection)
+        let codeFont = scaledMonospacedFont(textStyle: .callout, baseSize: 15, traitCollection: traitCollection)
+        let citationFont = uiFont(textStyle: .caption1, baseSize: 12, weight: .medium, traitCollection: traitCollection)
+        let linkFont = uiFont(textStyle: .body, baseSize: 17, weight: .regular, traitCollection: traitCollection)
 
-    private static func makeConfig(menuItems: [TextContextMenuItem]) -> MarkdownRenderConfig {
-        let body = streamingTextFonts(size: 16, weight: .regular)
-        let heading = streamingTextFonts(size: 22, weight: .semibold)
         let ink = TrailStyle.ink
         let menu: TextContextMenu? = menuItems.isEmpty
             ? nil
@@ -64,55 +64,99 @@ struct MarkdownAnswer: View {
             shouldAnimateText: false,
             blockQuoteStyle: .init(textFonts: body, textColor: .secondary),
             headingStyle: .init(
-                h1Font: streamingTextFonts(size: 28, weight: .semibold),
-                h2Font: streamingTextFonts(size: 23, weight: .semibold),
+                h1Font: h1Font,
+                h2Font: h2Font,
                 h3Font: heading, h4Font: heading, h5Font: body, h6Font: body, textColor: ink
             ),
             orderedListStyle: .init(textFonts: body, textColor: ink),
             paragraphStyle: .init(textFonts: body, textColor: ink),
             tableStyle: .init(
-                textFonts: streamingTextFonts(size: 12, weight: .regular),
+                textFonts: tableFont,
                 headerTextColor: ink, regularTextColor: ink,
                 headerBackgroundColor: TrailStyle.surface,
                 borderColor: .secondary.opacity(0.35), actionButtonColor: TrailStyle.accent
             ),
             inlineStyle: .init(
-                boldTextColor: ink, linkTextFont: uiFont(size: 16, weight: .regular),
+                boldTextColor: ink, linkTextFont: linkFont,
                 linkTextColor: TrailStyle.accent,
-                codeTextFont: .monospacedSystemFont(ofSize: 14, weight: .regular),
+                codeTextFont: codeFont,
                 codeTextColor: ink, codeBackgroundColor: TrailStyle.surface,
                 codeUnderlineColor: .secondary.opacity(0.35)
             ),
             textContextMenu: menu,
-            citationConfig: .init(isEnabled: false, font: uiFont(size: 12, weight: .medium),
-                                  textColor: TrailStyle.accent, backgroundColor: .clear)
+            citationConfig: .init(
+                isEnabled: false,
+                font: citationFont,
+                textColor: TrailStyle.accent,
+                backgroundColor: .clear
+            )
         )
     }
 
-    private static func streamingTextFonts(size: CGFloat, weight: UIFont.Weight) -> TextFonts {
-        TextFonts(
-            normal: uiFont(size: size, weight: weight),
-            italic: italicFont(size: size, weight: weight),
-            bold: uiFont(size: size, weight: .semibold),
-            boldItalic: italicFont(size: size, weight: .semibold),
+    private static func streamingTextFonts(
+        textStyle: UIFont.TextStyle,
+        baseSize: CGFloat,
+        weight: UIFont.Weight,
+        traitCollection: UITraitCollection
+    ) -> TextFonts {
+        let normalFont = uiFont(textStyle: textStyle, baseSize: baseSize, weight: weight, traitCollection: traitCollection)
+        let boldFont = uiFont(textStyle: textStyle, baseSize: baseSize, weight: .semibold, traitCollection: traitCollection)
+        let italic = italicFont(from: normalFont)
+        let boldItalic = italicFont(from: boldFont)
+        return TextFonts(
+            normal: normalFont,
+            italic: italic,
+            bold: boldFont,
+            boldItalic: boldItalic,
             preferredLetterSpacing: nil,
-            preferredLineHeight: size * 1.45
+            preferredLineHeight: normalFont.pointSize * 1.48
         )
     }
 
-    private static func uiFont(size: CGFloat, weight: UIFont.Weight) -> UIFont {
-        let baseFont = UIFont.systemFont(ofSize: size, weight: weight)
-        let roundedDescriptor = baseFont.fontDescriptor.withDesign(.rounded)
-            ?? baseFont.fontDescriptor
-        return UIFont(descriptor: roundedDescriptor, size: size)
+    private static func uiFont(
+        textStyle: UIFont.TextStyle,
+        baseSize: CGFloat,
+        weight: UIFont.Weight,
+        traitCollection: UITraitCollection
+    ) -> UIFont {
+        let baseFont = UIFont.systemFont(ofSize: baseSize, weight: weight)
+        let roundedDescriptor = baseFont.fontDescriptor.withDesign(.rounded) ?? baseFont.fontDescriptor
+        let rounded = UIFont(descriptor: roundedDescriptor, size: baseSize)
+        return UIFontMetrics(forTextStyle: textStyle).scaledFont(for: rounded, compatibleWith: traitCollection)
     }
 
-    private static func italicFont(size: CGFloat, weight: UIFont.Weight) -> UIFont {
-        let baseFont = uiFont(size: size, weight: weight)
+    private static func scaledMonospacedFont(
+        textStyle: UIFont.TextStyle,
+        baseSize: CGFloat,
+        traitCollection: UITraitCollection
+    ) -> UIFont {
+        let mono = UIFont.monospacedSystemFont(ofSize: baseSize, weight: .regular)
+        return UIFontMetrics(forTextStyle: textStyle).scaledFont(for: mono, compatibleWith: traitCollection)
+    }
+
+    private static func italicFont(from baseFont: UIFont) -> UIFont {
         guard let descriptor = baseFont.fontDescriptor.withSymbolicTraits(.traitItalic) else {
             return baseFont
         }
-        return UIFont(descriptor: descriptor, size: size)
+        return UIFont(descriptor: descriptor, size: baseFont.pointSize)
+    }
+
+    private static func uiContentSizeCategory(from dynamicTypeSize: DynamicTypeSize) -> UIContentSizeCategory {
+        switch dynamicTypeSize {
+        case .xSmall: .extraSmall
+        case .small: .small
+        case .medium: .medium
+        case .large: .large
+        case .xLarge: .extraLarge
+        case .xxLarge: .extraExtraLarge
+        case .xxxLarge: .extraExtraExtraLarge
+        case .accessibility1: .accessibilityMedium
+        case .accessibility2: .accessibilityLarge
+        case .accessibility3: .accessibilityExtraLarge
+        case .accessibility4: .accessibilityExtraExtraLarge
+        case .accessibility5: .accessibilityExtraExtraExtraLarge
+        @unknown default: .large
+        }
     }
 }
 

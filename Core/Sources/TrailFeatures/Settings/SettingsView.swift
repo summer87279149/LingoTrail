@@ -28,17 +28,20 @@ struct SettingsView: View {
                         emptyRetryCard
                     }
                 }
-                .frame(maxWidth: 650)
-                .padding(20)
-                .frame(maxWidth: .infinity)
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .background(TrailStyle.paper)
             .navigationTitle("后端模型设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                        .accessibilityIdentifier("close-model-settings")
+                    Button {
+                        dismiss()
+                    } label: {
+                        Label("关闭", systemImage: "xmark")
+                    }
+                    .accessibilityIdentifier("close-model-settings")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -70,6 +73,7 @@ struct SettingsView: View {
             }
         }
         .tint(TrailStyle.accent)
+        .presentationDragIndicator(.visible)
     }
 
     private func statusBanner(text: String, symbol: String, tint: Color) -> some View {
@@ -83,7 +87,7 @@ struct SettingsView: View {
             Spacer(minLength: 0)
         }
         .padding(12)
-        .background(TrailStyle.lime.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
+        .background(TrailStyle.accentSoft, in: RoundedRectangle(cornerRadius: 14))
     }
 
     private func routineSection(_ settings: RemoteModelSettings) -> some View {
@@ -116,7 +120,7 @@ struct SettingsView: View {
                     .frame(width: 40, height: 40)
                     .foregroundStyle(isSelected ? TrailStyle.forest : TrailStyle.accent)
                     .background(
-                        isSelected ? TrailStyle.lime : TrailStyle.accent.opacity(0.1),
+                        isSelected ? TrailStyle.lime : TrailStyle.accentSoft,
                         in: RoundedRectangle(cornerRadius: 12)
                     )
 
@@ -146,7 +150,7 @@ struct SettingsView: View {
             .overlay {
                 RoundedRectangle(cornerRadius: 18)
                     .strokeBorder(
-                        isSelected ? TrailStyle.accent : TrailStyle.ink.opacity(0.09),
+                        isSelected ? TrailStyle.accent : Color(uiColor: .separator).opacity(0.45),
                         lineWidth: isSelected ? 2 : 1
                     )
                     .allowsHitTesting(false)
@@ -211,8 +215,8 @@ struct SettingsView: View {
                     Image(systemName: "sparkles")
                         .font(.system(size: 17, weight: .semibold))
                         .frame(width: 38, height: 38)
-                        .foregroundStyle(TrailStyle.accent)
-                        .background(TrailStyle.accent.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                        .foregroundStyle(TrailStyle.forest)
+                        .background(TrailStyle.accentSoft, in: RoundedRectangle(cornerRadius: 12))
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text("当前 Siri 通道")

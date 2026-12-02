@@ -392,36 +392,33 @@ struct VocabularyWorkflowTests {
             )
         }
 
-        // Open Vocabulary Library sheet, filter, expand detail, and jump to a remote-only study.
-        // Do not `.finish()` `.openVocabularyLibrary` before dismissing because TCA PresentationReducer
-        // keeps a long-lived observation effect alive until the sheet becomes nil.
-        let openRemoteTask = store.send(.openVocabularyLibrary)
-        #expect(store.state.vocabularyLibrary != nil)
+        // Open Vocabulary Library tab, filter, expand detail, and jump to a remote-only study.
+        await store.send(.openVocabularyLibrary).finish()
+        #expect(store.state.selectedTab == .vocabulary)
+        #expect(store.state.vocabularyTab.items.count == 2)
+        #expect(store.state.vocabularyTab.filteredItems.count == 2)
 
-        await store.send(.vocabularyLibrary(.presented(.start))).finish()
-        #expect(store.state.vocabularyLibrary?.items.count == 2)
-        #expect(store.state.vocabularyLibrary?.filteredItems.count == 2)
+        await store.send(.vocabularyTab(.set(\.selectedKind, "phrase"))).finish()
+        #expect(store.state.vocabularyTab.filteredItems.map(\.id) == ["item-call-it-a-day"])
 
-        await store.send(.vocabularyLibrary(.presented(.set(\.selectedKind, "phrase")))).finish()
-        #expect(store.state.vocabularyLibrary?.filteredItems.map(\.id) == ["item-call-it-a-day"])
+        await store.send(.vocabularyTab(.set(\.selectedKind, "all"))).finish()
+        await store.send(.vocabularyTab(.set(\.searchQuery, "韧性"))).finish()
+        #expect(store.state.vocabularyTab.filteredItems.map(\.id) == ["item-wrap-up"])
 
-        await store.send(.vocabularyLibrary(.presented(.set(\.selectedKind, "all")))).finish()
-        await store.send(.vocabularyLibrary(.presented(.set(\.searchQuery, "韧性")))).finish()
-        #expect(store.state.vocabularyLibrary?.filteredItems.map(\.id) == ["item-wrap-up"])
+        await store.send(.vocabularyTab(.selectItem("item-call-it-a-day"))).finish()
+        #expect(store.state.vocabularyTab.selectedDetail?.occurrences.first?.eventId == "remote-study-id")
 
-        await store.send(.vocabularyLibrary(.presented(.selectItem("item-call-it-a-day")))).finish()
-        #expect(store.state.vocabularyLibrary?.selectedDetail?.occurrences.first?.eventId == "remote-study-id")
-
-        await store.send(.vocabularyLibrary(.presented(.openOccurrenceStudy("remote-study-id")))).finish()
-        await openRemoteTask.finish()
-        #expect(store.state.vocabularyLibrary == nil)
+        await store.send(.vocabularyTab(.openOccurrenceStudy("remote-study-id"))).finish()
+        #expect(store.state.selectedTab == .studies)
+        #expect(store.state.selectedStudyID == "remote-study-id")
         #expect(store.state.navigation == ["remote-study-id"])
 
         // Opening an already-cached local study jumps immediately
-        let openLocalTask = store.send(.openVocabularyLibrary)
-        await store.send(.vocabularyLibrary(.presented(.openOccurrenceStudy("local-study-id")))).finish()
-        await openLocalTask.finish()
-        #expect(store.state.vocabularyLibrary == nil)
+        await store.send(.openVocabularyLibrary).finish()
+        #expect(store.state.selectedTab == .vocabulary)
+        await store.send(.vocabularyTab(.openOccurrenceStudy("local-study-id"))).finish()
+        #expect(store.state.selectedTab == .studies)
+        #expect(store.state.selectedStudyID == "local-study-id")
         #expect(store.state.navigation == ["local-study-id"])
 
         // Cancelling a pending queued occurrence delegates to StudyClient.cancelQueuedCommand
