@@ -28,6 +28,7 @@ struct WatchRecordingsFeature {
         var activeTranscript: WatchTranscriptDocument?
         var selectedStartIndex: Int?
         var selectedEndIndex: Int?
+        var replacementIndex: Int?
         var mode: StudyMode = .comprehension
         var hasManuallyChosenMode = false
         var question: String = ""
@@ -88,7 +89,7 @@ struct WatchRecordingsFeature {
         }
 
         var activeRecordingItem: WatchRecordingItem? {
-            guard let fid = activeTranscript?.fileId else { return nil }
+            guard let fid = openedFileID else { return nil }
             return recordings.first { $0.fileId == fid }
         }
 
@@ -109,6 +110,7 @@ struct WatchRecordingsFeature {
         }
 
         mutating func clearSelection() {
+            replacementIndex = nil
             selectedStartIndex = nil
             selectedEndIndex = nil
             hasManuallyChosenMode = false
@@ -145,8 +147,12 @@ struct WatchRecordingsFeature {
         case closeTranscript
         case loadedTranscript(WatchTranscriptDocument, preserveSelection: Bool)
         case tapUnit(Int)
-        case selectMode(StudyMode)
+        case cancelReplacement
+        case replaceSelection
         case submitSelection
+        case submitOptions(mode: StudyMode, question: String)
+        case selectionSubmitted(fileID: String, studyID: String)
+        case submissionFailed(fileID: String, message: String)
         case openSavedStudy
         case failed(String)
         case clearError
@@ -401,46 +407,62 @@ struct WatchRecordingsFeature {
                 return .send(.delegate(.openStudy(id)))
 
             case .clearSelection:
+                guard !state.isSubmitting else { return .none }
                 state.clearSelection()
                 return .none
 
             case .tapUnit(let index):
-                guard let doc = state.activeTranscript, doc.units.indices.contains(index) else { return .none }
-                state.savedStudyID = nil
+                guard !state.isSubmitting, let doc = state.activeTranscript,
+                      doc.units.indices.contains(index) else { return .none }
                 if let start = state.selectedStartIndex, let end = state.selectedEndIndex {
                     if start == index && end == index {
-                        state.clearSelection()
+                        if state.question.nonBlank == nil {
+                            state.clearSelection()
+                        }
                         return .none
                     }
                     if index == end + 1 { state.selectedEndIndex = index }
                     else if index == start - 1 { state.selectedStartIndex = index }
                     else if index == end { state.selectedEndIndex = end - 1 }
                     else if index == start { state.selectedStartIndex = start + 1 }
-                    else {
-                        state.clearSelection()
-                        state.selectedStartIndex = index
-                        state.selectedEndIndex = index
+                    else if !(start...end).contains(index) {
+                        state.replacementIndex = index
+                        return .none
                     }
                 } else {
                     state.selectedStartIndex = index
                     state.selectedEndIndex = index
                 }
+                state.savedStudyID = nil
                 state.applySuggestedModeIfNeeded()
                 return .none
 
-            case .selectMode(let mode):
-                state.hasManuallyChosenMode = true
-                state.mode = mode
+            case .cancelReplacement:
+                state.replacementIndex = nil
                 return .none
 
-            case .submitSelection:
-                guard !state.isSubmitting,
-                      let doc = state.activeTranscript,
+            case .replaceSelection:
+                guard !state.isSubmitting, let index = state.replacementIndex,
+                      state.activeTranscript?.units.indices.contains(index) == true else { return .none }
+                state.clearSelection()
+                state.selectedStartIndex = index
+                state.selectedEndIndex = index
+                state.applySuggestedModeIfNeeded()
+                return .none
+
+            case .submitSelection, .submitOptions:
+                guard !state.isSubmitting else { return .none }
+                guard let doc = state.activeTranscript,
                       let first = state.selectedUnits.first,
                       let last = state.selectedUnits.last,
                       let selectedText = state.draftSelectedTextForSubmission.nonBlank else {
                     state.error = "请先选至少一句对话。"
                     return .none
+                }
+                if case let .submitOptions(mode, question) = action {
+                    state.hasManuallyChosenMode = true
+                    state.mode = mode
+                    state.question = question
                 }
                 state.isSubmitting = true
                 let draft = WatchSelectionDraft(
@@ -456,9 +478,12 @@ struct WatchRecordingsFeature {
                 return .run { [study] send in
                     do {
                         let eventID = try await study.selectWatchTranscript(draft)
-                        await send(.delegate(.savedWatchStudy(eventID)))
+                        await send(.selectionSubmitted(fileID: doc.fileId, studyID: eventID))
                     } catch {
-                        await send(.failed(shownError(error, fallback: "未能保存选中的对话。")))
+                        await send(.submissionFailed(
+                            fileID: doc.fileId,
+                            message: shownError(error, fallback: "未能保存选中的对话。")
+                        ))
                     }
                 }
 
@@ -467,15 +492,21 @@ struct WatchRecordingsFeature {
                 state.isLoadingTranscript = false
                 state.isRetranslating = false
                 state.isSavingVocabulary = false
-                state.isSubmitting = false
                 state.error = message
                 return .none
 
-            case .delegate(.savedWatchStudy(let id)):
+            case let .submissionFailed(fileID, message):
                 state.isSubmitting = false
-                state.savedStudyID = id
-                state.clearSelection()
+                if state.openedFileID == fileID { state.error = message }
                 return .none
+
+            case let .selectionSubmitted(fileID, studyID):
+                state.isSubmitting = false
+                if state.openedFileID == fileID {
+                    state.savedStudyID = studyID
+                    state.clearSelection()
+                }
+                return .send(.delegate(.savedWatchStudy(studyID)))
 
             case .delegate:
                 return .none

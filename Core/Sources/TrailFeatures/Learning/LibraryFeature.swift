@@ -157,6 +157,10 @@ struct LibraryFeature {
                     return .send(.vocabularyTab(.start))
                 }
                 return .none
+            case .binding(\.showDiscarded):
+                state.selectedStudyID = nil
+                state.navigation = []
+                return .none
             case .binding, .capture(.dismiss), .watchRecordings(.dismiss), .settings(.dismiss), .vocabularyLibrary(.dismiss):
                 return .none
             case .clearError:

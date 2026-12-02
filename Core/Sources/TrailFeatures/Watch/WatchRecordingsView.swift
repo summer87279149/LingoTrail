@@ -6,6 +6,8 @@ struct WatchRecordingsView: View {
     @Bindable var store: StoreOf<WatchRecordingsFeature>
     @Environment(\.scenePhase) private var scenePhase
     @State private var showsOptions = false
+    @State private var optionsMode = StudyMode.comprehension
+    @State private var optionsQuestion = ""
     @State private var confirmsTranscription = false
     @State private var dismissSavedBanner = false
 
@@ -53,8 +55,18 @@ struct WatchRecordingsView: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                 } else {
-                    ForEach(store.recordings) { item in
-                        recordingRow(item)
+                    ForEach(recordingGroups) { group in
+                        if group.items.count == 1, let item = group.items.first {
+                            recordingRow(item)
+                        } else if let first = group.items.min(by: { $0.segmentStartMs < $1.segmentStartMs }) {
+                            Section {
+                                ForEach(group.items.sorted { $0.segmentStartMs < $1.segmentStartMs }) { item in
+                                    recordingRow(item, showsSegment: true)
+                                }
+                            } header: {
+                                Text(recordingDate(first))
+                            }
+                        }
                     }
                 }
             }
@@ -67,19 +79,13 @@ struct WatchRecordingsView: View {
                     Button {
                         store.send(.openVocabulary)
                     } label: {
-                        Label("日常词表", systemImage: "character.book.closed")
+                        Text("转写词表")
                     }
+                    .tint(TrailStyle.forest)
                     .accessibilityIdentifier("open-watch-vocabulary")
                 }
                 .visibilityPriority(.high)
 
-                ToolbarOverflowMenu {
-                    Button {
-                        store.send(.refresh)
-                    } label: {
-                        Label("刷新列表", systemImage: "arrow.clockwise")
-                    }
-                }
             }
             .refreshable { await store.send(.refresh).finish() }
         } detail: {
@@ -89,7 +95,7 @@ struct WatchRecordingsView: View {
                 ContentUnavailableView {
                     Label("选择一段录音", systemImage: "waveform")
                 } description: {
-                    Text("从左侧点选一段手表录音，对照阅读中文原话与地道生活英语，点句即可深讲。")
+                    Text(store.recordings.isEmpty ? "在手表上录完音后，就能在这里读中英对照。" : "打开一段录音，阅读中英对照或选句讲解。")
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(TrailStyle.paper)
@@ -112,14 +118,44 @@ struct WatchRecordingsView: View {
         }
         .sheet(isPresented: $showsOptions) { selectionOptions }
         .sheet(isPresented: $store.isVocabularyPresented) { WatchVocabularySheet(store: store) }
+        .alert("改选这句？", isPresented: Binding(
+            get: { store.replacementIndex != nil },
+            set: { if !$0 { store.send(.cancelReplacement) } }
+        )) {
+            Button("改选这句") { store.send(.replaceSelection) }
+            Button("保留原选句", role: .cancel) { store.send(.cancelReplacement) }
+        } message: {
+            Text("改选后会清除原先选中的句子和讲解选项。")
+        }
         .alert("录音", isPresented: Binding(
             get: { store.error != nil }, set: { if !$0 { store.send(.clearError) } }
         )) { Button("好") {} } message: { Text(store.error ?? "") }
     }
 
+    private struct RecordingGroup: Identifiable {
+        let id: String
+        var items: [WatchRecordingItem]
+    }
+
+    private var recordingGroups: [RecordingGroup] {
+        var groups: [RecordingGroup] = []
+        var sessionPositions: [String: Int] = [:]
+        for item in store.recordings {
+            if let session = item.sessionId?.nonBlank {
+                if let position = sessionPositions[session] {
+                    groups[position].items.append(item)
+                    continue
+                }
+                sessionPositions[session] = groups.count
+            }
+            groups.append(RecordingGroup(id: item.sessionId.flatMap(\.nonBlank).map { "session:\($0)" } ?? item.fileId, items: [item]))
+        }
+        return groups
+    }
+
     @ViewBuilder
-    private func recordingRow(_ item: WatchRecordingItem) -> some View {
-        let content = recordingRowLabel(item)
+    private func recordingRow(_ item: WatchRecordingItem, showsSegment: Bool = false) -> some View {
+        let content = recordingRowLabel(item, showsSegment: showsSegment)
         if item.canOpenTranscript {
             content
                 .tag(item.fileId)
@@ -138,14 +174,13 @@ struct WatchRecordingsView: View {
         }
     }
 
-    private func recordingRowLabel(_ item: WatchRecordingItem) -> some View {
-        let date = Date(timeIntervalSince1970: Double(item.createdAtMs) / 1000)
+    private func recordingRowLabel(_ item: WatchRecordingItem, showsSegment: Bool) -> some View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text(date, format: .dateTime.month().day().hour().minute())
+                Text(showsSegment ? segmentRange(item) ?? recordingDate(item) : recordingDate(item))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                if item.segmentEndMs > item.segmentStartMs {
+                if !showsSegment, item.segmentEndMs > item.segmentStartMs {
                     Text(Self.time(item.segmentEndMs - item.segmentStartMs))
                         .font(.caption.monospacedDigit())
                         .padding(.horizontal, 6)
@@ -167,7 +202,7 @@ struct WatchRecordingsView: View {
             if let chinese = item.previewText?.nonBlank {
                 Text(chinese)
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary.opacity(0.8))
                     .lineLimit(2)
             } else {
                 Text(status(item))
@@ -229,8 +264,18 @@ struct WatchRecordingsView: View {
         guard let item = store.activeRecordingItem else {
             return "录音对话"
         }
-        let date = Date(timeIntervalSince1970: Double(item.createdAtMs) / 1000)
-        return date.formatted(.dateTime.month().day().hour().minute())
+        guard let range = segmentRange(item) else { return recordingDate(item) }
+        return "\(range) · \(recordingDate(item))"
+    }
+
+    private func recordingDate(_ item: WatchRecordingItem) -> String {
+        Date(timeIntervalSince1970: Double(item.createdAtMs) / 1000)
+            .formatted(.dateTime.month().day().hour().minute())
+    }
+
+    private func segmentRange(_ item: WatchRecordingItem) -> String? {
+        guard item.segmentEndMs > item.segmentStartMs else { return nil }
+        return "\(Self.time(item.segmentStartMs))–\(Self.time(item.segmentEndMs))"
     }
 
     private var detail: some View {
@@ -243,18 +288,6 @@ struct WatchRecordingsView: View {
                         Label(notice, systemImage: "arrow.clockwise")
                             .font(.subheadline)
                     }
-                }
-
-                if selectedCount > 0 {
-                    selectionPreviewStrip(proxy: proxy)
-                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                } else if store.savedStudyID != nil, !dismissSavedBanner {
-                    savedBanner
-                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
                 }
 
                 if let doc = store.activeTranscript {
@@ -290,46 +323,17 @@ struct WatchRecordingsView: View {
             .background(TrailStyle.paper)
             .navigationTitle(detailTitle)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .safeAreaInset(edge: .top, spacing: 0) {
                 if selectedCount > 0 {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button {
-                            store.send(.clearSelection)
-                        } label: {
-                            Label("取消选句", systemImage: "xmark")
-                        }
-                        .disabled(store.isSubmitting)
-                    }
-
-                    ToolbarItem(placement: .primaryAction) {
-                        Button {
-                            showsOptions = true
-                        } label: {
-                            Label("讲解选项", systemImage: "slider.horizontal.3")
-                        }
-                        .disabled(store.isSubmitting)
-                    }
-                    .visibilityPriority(.high)
-
-                    ToolbarItem(placement: .topBarPinnedTrailing) {
-                        Button {
-                            store.send(.submitSelection)
-                        } label: {
-                            if store.isSubmitting {
-                                ProgressView()
-                            } else {
-                                Label("讲解", systemImage: "sparkles")
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .badge(selectedCount)
-                        .disabled(store.isSubmitting)
-                        .accessibilityLabel("讲解已选的 \(selectedCount) 句")
-                        .accessibilityIdentifier("submit-watch-selection")
-                    }
-                    .visibilityPriority(.high)
+                    selectionBar(proxy: proxy)
+                } else if store.savedStudyID != nil, !dismissSavedBanner {
+                    savedBanner
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(TrailStyle.paper)
                 }
-
+            }
+            .toolbar {
                 ToolbarOverflowMenu {
                     if !store.bookmarkedUnits.isEmpty {
                         Menu("跳到标记", systemImage: "bookmark") {
@@ -344,7 +348,7 @@ struct WatchRecordingsView: View {
                     Button {
                         store.send(.openVocabulary)
                     } label: {
-                        Label("日常词表", systemImage: "character.book.closed")
+                        Label("转写词表", systemImage: "character.book.closed")
                     }
 
                     if store.activeTranscript?.units.isEmpty == false {
@@ -353,7 +357,7 @@ struct WatchRecordingsView: View {
                         } label: {
                             Label("重新翻译", systemImage: "arrow.triangle.2.circlepath")
                         }
-                        .disabled(store.isTranslationRunning || store.isRetranslating)
+                        .disabled(store.isTranslationRunning || store.isRetranslating || store.isSubmitting)
                     }
 
                     if store.activeRecordingItem?.hasLocalFileOnMac == true {
@@ -362,6 +366,7 @@ struct WatchRecordingsView: View {
                         } label: {
                             Label("重新转写", systemImage: "waveform")
                         }
+                        .disabled(store.isSubmitting)
                     }
                 }
             }
@@ -385,7 +390,7 @@ struct WatchRecordingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 if unitCount > 0 {
-                    Text("共 \(unitCount) 句 · 点句可选，点相邻句可连选")
+                    Text(selectedCount == 0 && store.savedStudyID == nil ? "共 \(unitCount) 句 · 点句选取，相邻句可连选" : "共 \(unitCount) 句")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -394,56 +399,80 @@ struct WatchRecordingsView: View {
         }
     }
 
-    private func selectionPreviewStrip(proxy: ScrollViewProxy) -> some View {
-        let first = store.selectedUnits.first
-        let previewText = store.mergedIdiomaticEnglish ?? store.mergedSelectedText
-        return Button {
-            if let unitId = first?.unitId {
-                withAnimation {
-                    proxy.scrollTo(unitId, anchor: .center)
-                }
+    private func selectionBar(proxy: ScrollViewProxy) -> some View {
+        let locate = Button {
+            if let first = store.selectedUnits.first {
+                withAnimation { proxy.scrollTo(first.unitId, anchor: .center) }
             }
         } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(TrailStyle.accent)
-                    .font(.title3)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text("已选 \(selectedCount) 句")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(TrailStyle.forest)
-                        if let first {
-                            Text(Self.time(first.startMs))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Text("点此处定位 · 点相邻句可连选")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    if !previewText.isEmpty {
-                        Text(previewText)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(TrailStyle.ink)
-                            .lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 4)
-                Image(systemName: "arrow.up.and.down.text.horizontal")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            Label("已选 \(selectedCount) 句 · 定位", systemImage: "arrow.up.and.down.text.horizontal")
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .tint(TrailStyle.forest)
+
+        return ViewThatFits(in: .horizontal) {
+            HStack {
+                locate
+                Spacer(minLength: 8)
+                selectionActions
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(TrailStyle.accentSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(TrailStyle.accent.opacity(0.45), lineWidth: 1)
-                    .allowsHitTesting(false)
+            VStack(alignment: .leading, spacing: 6) {
+                locate
+                selectionActions
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                locate
+                submitButton
+                HStack {
+                    optionsButton
+                    clearSelectionButton
+                }
             }
         }
-        .buttonStyle(.plain)
+        .font(.subheadline)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(TrailStyle.accentSoft)
+        .background(TrailStyle.paper)
+    }
+
+    private var selectionActions: some View {
+        HStack(spacing: 6) {
+            optionsButton
+            clearSelectionButton
+            submitButton
+        }
+    }
+
+    private var optionsButton: some View {
+        Button("讲解选项") {
+            optionsMode = store.mode
+            optionsQuestion = store.question
+            showsOptions = true
+        }
+        .tint(TrailStyle.forest)
+        .disabled(store.isSubmitting)
+    }
+
+    private var clearSelectionButton: some View {
+        Button("清除选句", systemImage: "xmark") {
+            store.send(.clearSelection)
+        }
+        .labelStyle(.iconOnly)
+        .frame(minWidth: 44, minHeight: 44)
+        .tint(TrailStyle.forest)
+        .disabled(store.isSubmitting)
+    }
+
+    private var submitButton: some View {
+        Button(store.isSubmitting ? "正在保存…" : "讲解这 \(selectedCount) 句") {
+            store.send(.submitSelection)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(TrailStyle.primaryActionFill)
+        .disabled(store.isSubmitting)
+        .accessibilityIdentifier("submit-watch-selection")
     }
 
     private var savedBanner: some View {
@@ -459,6 +488,7 @@ struct WatchRecordingsView: View {
             }
             .font(.subheadline.weight(.semibold))
             .buttonStyle(.bordered)
+            .tint(TrailStyle.forest)
             Button {
                 dismissSavedBanner = true
             } label: {
@@ -513,7 +543,7 @@ struct WatchRecordingsView: View {
 
                     Text(unit.text)
                         .font(hasEnglish ? .subheadline : .body)
-                        .foregroundStyle(hasEnglish ? .secondary : TrailStyle.ink)
+                        .foregroundStyle(.primary.opacity(hasEnglish ? 0.8 : 1))
                         .multilineTextAlignment(.leading)
 
                     if let english = unit.idiomaticEnglish?.nonBlank, english != unit.text {
@@ -546,38 +576,45 @@ struct WatchRecordingsView: View {
     private var selectionOptions: some View {
         NavigationStack {
             Form {
-                Section("选中的原话") {
-                    Text(store.mergedSelectedText)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    if let english = store.mergedIdiomaticEnglish {
-                        Text(english)
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(TrailStyle.ink)
-                    }
-                }
-                Picker("讲解方式", selection: Binding(get: { store.mode }, set: { store.send(.selectMode($0)) })) {
+                Picker("讲解方式", selection: $optionsMode) {
                     ForEach(StudyMode.allCases) { mode in Text(mode.title).tag(mode) }
                 }
-                TextField("想问什么？（选填）", text: $store.question, axis: .vertical)
-                    .lineLimit(2...5)
-                if let context = store.surroundingContextText {
-                    DisclosureGroup("随讲解附上的对话") { Text(context).font(.subheadline) }
+                Section("想问什么？（选填）") {
+                    TextField("例如：这句还能怎么说？", text: $optionsQuestion, axis: .vertical)
+                        .lineLimit(2...5)
                 }
+                Section {
+                    DisclosureGroup("已选 \(selectedCount) 句") {
+                        Text(store.mergedSelectedText)
+                        if let english = store.mergedIdiomaticEnglish {
+                            Text(english)
+                        }
+                    }
+                    if let context = store.surroundingContextText {
+                        DisclosureGroup("随讲解附上的对话") { Text(context).font(.subheadline) }
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                Button("开始讲解") {
+                    store.send(.submitOptions(mode: optionsMode, question: optionsQuestion))
+                    showsOptions = false
+                }
+                .buttonStyle(TrailPrimaryButton())
+                .disabled(selectedCount == 0 || store.isSubmitting)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(TrailStyle.paper)
             }
             .navigationTitle("讲解选项")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        showsOptions = false
-                    } label: {
-                        Label("完成", systemImage: "checkmark")
-                    }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showsOptions = false }
                 }
             }
         }
-        .tint(TrailStyle.accent)
+        .tint(TrailStyle.forest)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }

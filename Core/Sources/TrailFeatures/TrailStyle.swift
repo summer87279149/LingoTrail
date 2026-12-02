@@ -45,7 +45,7 @@ enum TrailStyle {
 
     static let primaryActionFill = Color(uiColor: UIColor { traits in
         if traits.userInterfaceStyle == .dark {
-            return UIColor(red: 0.08, green: 0.58, blue: 0.55, alpha: 1)
+            return UIColor(red: 0.08, green: 0.44, blue: 0.42, alpha: 1)
         }
         return UIColor(red: 0.06, green: 0.43, blue: 0.41, alpha: 1)
     })

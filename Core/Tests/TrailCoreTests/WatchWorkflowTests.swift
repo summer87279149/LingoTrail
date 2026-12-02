@@ -137,7 +137,7 @@ struct WatchWorkflowTests {
             transcriptVersion: 1,
             recordingSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
             segmentStartMs: 0,
-            segmentEndMs: 12_000,
+            segmentEndMs: 13_000,
             bookmarksMs: [3_500],
             asrEngine: "whisper.cpp",
             asrVersion: "ggml-model-whisper-turbo.bin",
@@ -146,6 +146,7 @@ struct WatchWorkflowTests {
                 WatchTranscriptUnit(unitId: "v1-u1", index: 1, startMs: 2400, endMs: 5600, text: "We can tap into their experience right away.", speakerLabel: nil, engineScore: nil, nearBookmark: true),
                 WatchTranscriptUnit(unitId: "v1-u2", index: 2, startMs: 5800, endMs: 8400, text: "That will save us two weeks.", speakerLabel: nil, engineScore: nil, nearBookmark: false),
                 WatchTranscriptUnit(unitId: "v1-u3", index: 3, startMs: 8600, endMs: 11000, text: "Sounds like a solid plan.", speakerLabel: nil, engineScore: nil, nearBookmark: false),
+                WatchTranscriptUnit(unitId: "v1-u4", index: 4, startMs: 11200, endMs: 13000, text: "Let's get started.", speakerLabel: nil, engineScore: nil, nearBookmark: false),
             ]
         )
 
@@ -198,18 +199,28 @@ struct WatchWorkflowTests {
         #expect(store.state.selectedStartIndex == 1)
         #expect(store.state.selectedEndIndex == 2)
         #expect(store.state.mergedSelectedText == "We can tap into their experience right away. That will save us two weeks.")
-        // Context automatically includes 1 unit before (u0) and 1 unit after (u3)
+        // Context includes nearby sentences.
         #expect(store.state.surroundingContextText?.contains("Hey, how is the new project going?") == true)
         #expect(store.state.surroundingContextText?.contains("Sounds like a solid plan.") == true)
 
-        // Switch mode to correction and submit
-        await store.send(.selectMode(.correction)).finish()
-        await store.send(.submitSelection).finish()
+        let question = "tap into 还能怎么用？"
+        await store.send(.set(\.question, question)).finish()
+        await store.send(.tapUnit(4)).finish()
+        #expect(store.state.replacementIndex == 4)
+        #expect(store.state.selectedStartIndex == 1)
+        #expect(store.state.selectedEndIndex == 2)
+        #expect(store.state.question == question)
+        await store.send(.cancelReplacement).finish()
+        #expect(store.state.replacementIndex == nil)
+        #expect(store.state.question == question)
+
+        await store.send(.submitOptions(mode: .correction, question: question)).finish()
 
         let sent = captured.value
         #expect(sent?.firstUnitId == "v1-u1")
         #expect(sent?.lastUnitId == "v1-u2")
         #expect(sent?.mode == .correction)
+        #expect(sent?.question == question)
         #expect(store.state.savedStudyID == expectedEventID)
         #expect(store.state.activeTranscript?.fileId == doc.fileId)
         #expect(store.state.selectedStartIndex == nil)

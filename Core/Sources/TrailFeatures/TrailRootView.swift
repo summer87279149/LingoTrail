@@ -268,6 +268,13 @@ public struct TrailRootView: View {
             .navigationTitle(store.showDiscarded ? "已放弃" : "学习")
             .searchable(text: $store.searchQuery, prompt: "搜原句、来源或问题")
             .toolbar {
+                if store.showDiscarded {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("返回学习列表") {
+                            store.send(.binding(.set(\.showDiscarded, false)))
+                        }
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         store.send(.openSettings)
@@ -280,13 +287,12 @@ public struct TrailRootView: View {
                 .visibilityPriority(.high)
 
                 ToolbarOverflowMenu {
-                    Button {
-                        store.send(.binding(.set(\.showDiscarded, !store.showDiscarded)))
-                    } label: {
-                        Label(
-                            store.showDiscarded ? "返回学习列表" : "查看已放弃",
-                            systemImage: store.showDiscarded ? "text.book.closed" : "eye.slash"
-                        )
+                    if !store.showDiscarded {
+                        Button {
+                            store.send(.binding(.set(\.showDiscarded, true)))
+                        } label: {
+                            Label("查看已放弃", systemImage: "eye.slash")
+                        }
                     }
 
                     Button {
@@ -313,7 +319,7 @@ public struct TrailRootView: View {
             }
         } detail: {
             if let id = store.selectedStudyID,
-               let item = store.studies.first(where: { $0.id == id }) {
+               let item = store.studies.first(where: { $0.id == id && $0.isDiscarded == store.showDiscarded }) {
                 if #available(iOS 27.3, macOS 27.3, *) {
                     StudyDetailView(item: item, isPaired: store.mac != nil, store: store)
                         .appEntityIdentifier(EntityIdentifier(for: SiriStudyTarget.self, identifier: item.id))
@@ -322,16 +328,22 @@ public struct TrailRootView: View {
                 }
             } else {
                 ContentUnavailableView {
-                    Label("选择一条学习记录", systemImage: "text.book.closed")
+                    Label(
+                        store.filteredStudies.isEmpty
+                            ? (store.showDiscarded ? "暂无可查看的记录" : "学习记录")
+                            : "选择一条学习记录",
+                        systemImage: "text.book.closed"
+                    )
                 } description: {
-                    Text("从左侧挑一条记录看讲解，或点按钮拍下眼前的英文。")
-                } actions: {
-                    Button {
-                        store.send(.openCapture)
-                    } label: {
-                        Label("拍照学习", systemImage: "camera.fill")
+                    if store.filteredStudies.isEmpty {
+                        if !store.searchQuery.trimmed.isEmpty || store.sourceFilter != .all {
+                            Text("换个关键词，或切换来源筛选试试。")
+                        } else if store.showDiscarded {
+                            Text("放弃的记录会出现在这里，可以随时恢复。")
+                        }
+                    } else {
+                        Text(store.showDiscarded ? "打开一条记录查看，也可以从列表恢复。" : "打开一条记录查看讲解。")
                     }
-                    .buttonStyle(.borderedProminent)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(TrailStyle.paper)
